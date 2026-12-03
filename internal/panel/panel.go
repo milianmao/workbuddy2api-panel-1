@@ -1421,6 +1421,12 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
 	uid := r.PathValue("uid")
+	// 先记下这台号当前挂在哪：Remove 之后 Snapshot 里就查不到这条了，而解绑要靠它
+	// 才知道「有没有 binding 要清」，日志也要它才说得清释放了哪个节点的容量。
+	bind, hasBind := proxypool.Binding{}, false
+	if p.cfg.ProxyPool != nil {
+		bind, hasBind = p.cfg.ProxyPool.Snapshot().Bindings[uid]
+	}
 	a := p.cfg.Pool.Remove(uid)
 	if a == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
@@ -1433,12 +1439,30 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if fileMsg != "" {
-		log.Printf("panel: remove uid=%s（auth 文件删除失败: %s）", uid, fileMsg)
+		// 凭证文件还在 ⇒ 下一次目录热重载会把这台号原样拉回池里（issue #199），
+		// 此时解绑等于把用户手配的出口白送掉，因此保留 binding。
+		log.Printf("panel: remove uid=%s（auth 文件删除失败: %s；保留代理绑定 proxy_id=%q）", uid, fileMsg, bind.ProxyID)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_error": fileMsg})
 		return
 	}
-	log.Printf("panel: remove uid=%s（已出池并删除凭证文件）", uid)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	// 出池的号不会再参与选号，binding 留在 proxy-pool.json 里已无任何用处，只会
+	// 永久占住某个节点的一份容量（每节点上限 5）——删号必须连绑定一起清，否则删的
+	// 号越多、号池能给新号绑的节点就越少。
+	unbound := false
+	if hasBind && p.cfg.ProxyPool != nil {
+		if err := p.cfg.ProxyPool.Unbind(uid); err != nil {
+			log.Printf("panel: remove uid=%s（已出池并删除凭证文件，但解绑代理失败: %v；binding 仍占着 proxy_id=%q）", uid, err, bind.ProxyID)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unbound": false})
+			return
+		}
+		unbound = true
+	}
+	if unbound {
+		log.Printf("panel: remove uid=%s（已出池并删除凭证文件）并解绑代理 mode=%s proxy_id=%q", uid, bind.Mode, bind.ProxyID)
+	} else {
+		log.Printf("panel: remove uid=%s（已出池并删除凭证文件）", uid)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unbound": unbound})
 }
 
 // ---------------------------------------------------------------------------
