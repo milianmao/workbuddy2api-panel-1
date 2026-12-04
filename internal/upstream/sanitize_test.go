@@ -705,6 +705,7 @@ func TestPrepareBodyRewritesDshPaths(t *testing.T) {
 		t.Fatalf("出站 body 未被改写: %s", out)
 	}
 }
+
 // ---- 本仓补丁：DSH 身份首句整句改写（与上游品牌词规则同属 identity 作用域）----
 
 // identitySentenceRule 取本仓新增的整句规则：identity 表里唯一「以身份句开头且含品牌词」
@@ -782,7 +783,7 @@ func TestIdentitySentenceDetectedAndIdempotent(t *testing.T) {
 func TestPrepareBodySanitizesIdentitySentence(t *testing.T) {
 	rw := identitySentenceRule(t)
 	body := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"` + rw[0] + `."}]}`)
-	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "")
+	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "", "")
 	if strings.Contains(string(out), rw[0]) {
 		t.Errorf("system 原文案仍出站：%s", out)
 	}

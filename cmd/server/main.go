@@ -765,7 +765,7 @@ func main() {
 	// 日志看起来像线路坏了、实际上只是还没探。有上限、仍是异步（监听已在此之前 bind）。
 	go func() {
 		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		proxies.CheckAll(probeCtx)
+		proxySvc.CheckAll(probeCtx)
 		cancel()
 		warmModelRates(ctx, up, p)
 	}()
