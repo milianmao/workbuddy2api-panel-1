@@ -25,6 +25,10 @@ type Pool struct {
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
+	// egressReady 出口可用性判据（SetEgressReady 注入；nil = 不判定，零行为变化）。
+	// 用于把「号本身健康、但它钉住的代理被判死了」这种号从候选里剔除：选它这一单
+	// 必然在拨号前失败（代理池 selectLocked 报 no healthy proxy available）。见 state.go。
+	egressReady func(uid, realm string) bool
 	// 熔断器调优（SetBreaker 注入；默认值见 defaultBreaker*）。
 	breakerThreshold   int
 	breakerCooldown    time.Duration
@@ -361,6 +365,16 @@ func (p *Pool) CreditFloor() int64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.creditFloor
+}
+
+// SetEgressReady 注入出口可用性判据（main 装配期调用，传 proxypool.Manager.EgressReady）。
+//
+// 传 nil 即关掉这项判定（行为回到注入前）：测试与「没有代理池」的部署都不需要它。
+// 闭包会在选号路径上被调用（每次候选判定一次），实现必须是纯内存读、不阻塞。
+func (p *Pool) SetEgressReady(fn func(uid, realm string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.egressReady = fn
 }
 
 // SetCreditFloor 注入积分保底线（main 从 config 解析后调用）。

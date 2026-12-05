@@ -281,6 +281,10 @@ func main() {
 	// 缺省关），打开后随健康探测**经该代理自己**去查——才是每个节点自己的出口。
 	proxySvc.SetExitLookup(cfg.Features.ProxyExitLookup)
 	up.ProxyPool = proxySvc
+	// 选号前置判定：号健康但它钉住的代理被判死时，这一单必然在拨号前失败（503
+	// proxy_unavailable），跳过它、让请求落到别的号上——否则一次节点故障会被放大成
+	// 一片 503，且会话粘性会把同一个号钉死到会话结束。
+	p.SetEgressReady(proxySvc.EgressReady)
 
 	nodeBridge, bridgeErr := nodebridge.Load(stateSibling(cfg.StateFile, "proxies.json"))
 	if bridgeErr != nil {

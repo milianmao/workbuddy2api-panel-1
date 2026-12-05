@@ -816,9 +816,19 @@ func (p *Pool) selectable(e *entry, now time.Time, model string) bool {
 		return false
 	}
 	if model != "" {
-		return e.healthyForModel(now, model)
+		if !e.healthyForModel(now, model) {
+			return false
+		}
+	} else if !e.healthy(now) {
+		return false
 	}
-	return e.healthy(now)
+	// 出口判据放最后：它要拿代理池的锁，前面的便宜判据先挡掉大部分候选。
+	// 号健康但出口被判死时这一单必然在拨号前失败（do=0ms），跳过它比打过去再 503 好：
+	// 请求会落到别的号上；会话粘性同理（PickByUID 返回 nil → 降级换号）。
+	if p.egressReady != nil && !p.egressReady(e.a.UID, e.a.Realm()) {
+		return false
+	}
+	return true
 }
 
 // ServableNow 报告池当前是否可服务：存在至少一个 healthy 且未占满在途名额的账号。

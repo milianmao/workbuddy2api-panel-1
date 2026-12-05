@@ -23,12 +23,13 @@ type NoPick struct {
 	Reserve      int // 保留积分停牌（pool.reserve_credits，默认 10）
 	Floor        int // 积分保底（pool.credit_floor，默认 0 = 关闭）
 	Tried        int // 本次请求已试过（MaxRotate 轮转）
+	Egress       int // 出口被判死（节点 unhealthy / 停用 / 已删）：号没问题，这一单必然在拨号前失败
 }
 
 // String 紧凑单行，供日志与 503 的 gateway_hint 直接引用。
 func (n NoPick) String() string {
-	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
-		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Tried)
+	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d egress=%d tried=%d",
+		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Egress, n.Tried)
 }
 
 // NoPickForRealm 复刻 pick 的排除顺序给账号归类。tried 为 nil 时不计轮转。
@@ -66,6 +67,10 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.RulesBlocked++
 		case !healthy:
 			n.Cooling++
+		case p.egressReady != nil && !p.egressReady(uid, e.a.Realm()):
+			// 出口判死（代理节点 unhealthy / 停用 / 已删）：号本身没毛病，但这一单
+			// 必然在拨号前失败。单列出来，否则「节点挂了」会被读成「号全挂了」。
+			n.Egress++
 		case p.floorBlockedForRealmModel(e, model, realm, now):
 			n.Floor++
 		default:

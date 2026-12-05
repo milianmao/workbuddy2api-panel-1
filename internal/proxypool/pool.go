@@ -784,6 +784,46 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 	return selected, true, nil
 }
 
+// EgressReady 判断「这一单的出口能不能用」，供选号前置过滤（入口 pool.selectable）。
+//
+// 为什么要它：固定绑定的号一旦钉到被判死的节点上，请求在拨号前就会失败
+// （selectLocked → no healthy proxy available，do=0ms），而账号本身仍是 healthy——
+// 选号与会话粘性只看账号状态，于是**每次都还挑这个号**，把一次节点故障放大成
+// 一片 503（实测：5 个号两小时 119 条 503，会话越粘、命中越集中）。
+//
+// 判据与 selectLocked 逐条对齐（只排除被判死与停用；pending 没测过照旧放行），
+// 区别只是「先问一句」而不是真去拨号：
+//   - 没有显式绑定 → 看 realm 默认出口；不是 fixed（direct / random）→ true，
+//     这种账号用哪个节点要到请求时才定，账号层面无从预判；
+//   - 绑定的节点已被删（换订阅后 reconcile）→ false；
+//   - 节点停用或被判 unhealthy → false。
+func (m *Manager) EgressReady(uid, realm string) bool {
+	if m == nil || uid == "" {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return true // 池已关闭：留给请求路径自己报错，别在这里把整池判成不可选
+	}
+	b, bound := m.data.Bindings[uid]
+	if !bound {
+		if rb, ok := m.data.Realms[realmKey(realm)]; ok {
+			b = rb
+		}
+	}
+	if b.Mode != "fixed" || b.ProxyID == "" {
+		return true
+	}
+	for _, n := range m.data.Nodes {
+		if n.ID != b.ProxyID {
+			continue
+		}
+		return n.Enabled && m.health[n.ID].status != "unhealthy"
+	}
+	return false
+}
+
 // ExitKey 返回账号当前路由的出口标识（fixed → 节点 ID；random/direct → ""）。
 // 供 WAF IP 级分组使用：只有固定出口才谈得上「同 IP 连坐」。
 func (m *Manager) ExitKey(uid string) string {
