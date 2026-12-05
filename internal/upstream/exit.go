@@ -72,10 +72,14 @@ func (c *Client) do(req *http.Request, a *auth.Auth, chat bool) (*http.Response,
 	if chat {
 		client = chatClient
 	}
-	// 按凭据再分一层连接池（上游 #324）：同一出口 / 同一上游主机下，两个账号绝不
-	// 共用一条 TCP/TLS，否则一条连接上会先后出现两个 Authorization（见 connpool.go）。
-	// 直连账号靠这一层隔离；经代理的账号下面还会按 (节点, 凭据) 再分一池。
-	client = c.clientFor(client, a)
+	// 按凭据再分一层连接池（上游 #324）：同一上游主机下两个账号绝不共用一条 TCP/TLS，
+	// 否则一条连接上会先后出现两个 Authorization（见 connpool.go）。
+	// 只对「共享底座」生效：注入了账号级 transport 时，它本身已按出口隔离，再套一层
+	// 基座克隆反而会把它顶掉（connpool 的派生池是基座 Clone，不继承账号级拨号闭包）。
+	// 经代理的账号另有一层隔离：下面 ProxyPool.Do 按 (节点, 凭据) 分池。
+	if c.accountTransport == nil {
+		client = c.clientFor(client, a)
+	}
 	prepared := applyOfficialHead(req)
 	if c.ProxyPool == nil || a == nil {
 		return client.Do(prepared)
