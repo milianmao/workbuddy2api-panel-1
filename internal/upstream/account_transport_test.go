@@ -27,19 +27,19 @@ func newTransportCounting(t *testing.T, ln net.Listener, dials *int64) *http.Tra
 // TestClientForFallbacks 未注入 / 闭包返回 nil / a 为 nil 时回落共享 client。
 func TestClientForFallbacks(t *testing.T) {
 	c := New()
-	reg, chat := c.clientFor(&auth.Auth{UID: "u1"})
+	reg, chat := c.clientPairFor(&auth.Auth{UID: "u1"})
 	if reg != c.HTTP || chat != c.ChatHTTP {
 		t.Fatal("未注入 accountTransport 时应回落共享 client")
 	}
 	// 闭包返回 nil → 直连。
 	c.SetAccountTransport(func(a *auth.Auth) (*http.Transport, string) { return nil, "" })
-	reg, chat = c.clientFor(&auth.Auth{UID: "u1"})
+	reg, chat = c.clientPairFor(&auth.Auth{UID: "u1"})
 	if reg != c.HTTP || chat != c.ChatHTTP {
 		t.Fatal("闭包返回 nil 应回落共享 client")
 	}
 	// a 为 nil（无账号上下文的调用）→ 直连。
 	c.SetAccountTransport(func(a *auth.Auth) (*http.Transport, string) { return &http.Transport{}, "k" })
-	reg, chat = c.clientFor(nil)
+	reg, chat = c.clientPairFor(nil)
 	if reg != c.HTTP || chat != c.ChatHTTP {
 		t.Fatal("a=nil 应回落共享 client")
 	}
@@ -56,8 +56,8 @@ func TestClientForCachesByTransport(t *testing.T) {
 	a := &auth.Auth{UID: "u1"}
 	// 模拟 main 的配置覆盖：直连路径超时被改成非默认值，代理 pair 必须跟随。
 	c.HTTP.Timeout = 45 * time.Second
-	r1, c1 := c.clientFor(a)
-	r1b, c1b := c.clientFor(a)
+	r1, c1 := c.clientPairFor(a)
+	r1b, c1b := c.clientPairFor(a)
 	if r1 != r1b || c1 != c1b {
 		t.Fatal("同 transport 应命中缓存")
 	}
@@ -68,7 +68,7 @@ func TestClientForCachesByTransport(t *testing.T) {
 		t.Fatalf("chat 应镜像 c.chatHTTP().Timeout: got %v want %v", c1.Timeout, c.chatHTTP().Timeout)
 	}
 	c.SetAccountTransport(func(a *auth.Auth) (*http.Transport, string) { return tr2, "node-a" })
-	r2, c2 := c.clientFor(a)
+	r2, c2 := c.clientPairFor(a)
 	if r2 == r1 || c2 == c1 {
 		t.Fatal("换 transport 应换 client")
 	}
@@ -183,11 +183,11 @@ func TestClientForCacheKeyedByNodeID(t *testing.T) {
 	tr2 := &http.Transport{}
 	a := &auth.Auth{UID: "u1"}
 	c.SetAccountTransport(func(x *auth.Auth) (*http.Transport, string) { return tr1, "node-a" })
-	r1, ch1 := c.clientFor(a)
+	r1, ch1 := c.clientPairFor(a)
 
 	// 同一节点 ID、新 transport 实例（内容更新）→ 条目原地替换。
 	c.SetAccountTransport(func(x *auth.Auth) (*http.Transport, string) { return tr2, "node-a" })
-	r2, ch2 := c.clientFor(a)
+	r2, ch2 := c.clientPairFor(a)
 	if r2 == r1 || ch2 == ch1 {
 		t.Fatal("transport 换实例后应换 client")
 	}
@@ -205,7 +205,7 @@ func TestEvictAccountClients(t *testing.T) {
 	tr := &http.Transport{}
 	c.SetAccountTransport(func(x *auth.Auth) (*http.Transport, string) { return tr, "node-a" })
 	a := &auth.Auth{UID: "u1"}
-	r1, _ := c.clientFor(a)
+	r1, _ := c.clientPairFor(a)
 	if n := len(c.acctClients); n != 1 {
 		t.Fatalf("entries=%d", n)
 	}
@@ -218,7 +218,7 @@ func TestEvictAccountClients(t *testing.T) {
 	if n := len(c.acctClients); n != 0 {
 		t.Fatalf("淘汰后 entries=%d", n)
 	}
-	r2, _ := c.clientFor(a)
+	r2, _ := c.clientPairFor(a)
 	if r2 == r1 {
 		t.Fatal("淘汰后应重建 client")
 	}

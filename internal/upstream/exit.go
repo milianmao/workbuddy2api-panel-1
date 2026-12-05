@@ -2,9 +2,10 @@
 //
 // 上游把「头名拼写对齐（headcase.go）」和「补回官方必发的 Connection 头」挂在
 // internal/upstream/proxy.go 的 do() 里——那是上游代理池带来的单一出站收口。
-// 本 fork 没有那个 do()：账号级代理池走 clientFor(a) 取 client、调用点直接
-// client.Do(req)，出站点是 13 个而不是 1 个。所以这里用 sendAligned 做同一个
-// 收口，语义与上游 do() 完全一致（先纠拼写，再补 Connection，最后才发）。
+// 本 fork 的 do() 就在这里（上游那份 proxy.go 我们不收，等价实现放 exit.go），
+// 语义逐字对齐：先按账号取 client，再按凭据分池，然后纠头名拼写、补 Connection，
+// 最后交 #122 代理池按 uid 选节点。sendAligned 是给绕过 do() 的零星调用点用的
+// 同一个收口（语义一致：先纠拼写，再补 Connection，最后才发）。
 package upstream
 
 import (
@@ -59,21 +60,26 @@ func sendAligned(client *http.Client, req *http.Request) (*http.Response, error)
 	return client.Do(applyOfficialHead(req))
 }
 
-// do 是上游的「单一出站口」（他们代理池带来的收口）。本 fork 的账号级出口是
-// clientFor(a)，但上游自带的测试与探针都按 do(req, a, chat) 调用——保留同签名，
-// 让那些用例原样跑，实现仍是我们那套：按账号取 client，再走 sendAligned。
+// do 是「单一出站口」：上游自带的测试与探针都按 do(req, a, chat) 调用，
+// 实现是本 fork 那套——按账号取 client（clientPairFor），再按凭据分池
+// （connpool，上游 #324），最后交代理池选节点。
 // 出口顺序固定：先按路径补头形态（拼写 + Connection），再交 #122 代理池按 uid
 // 选节点。池子未装配（ProxyPool == nil）或 a 为空时退回原直连底座——与上游
 // do() 的分支一致，保证未启用代理池时行为零变化。
 func (c *Client) do(req *http.Request, a *auth.Auth, chat bool) (*http.Response, error) {
-	regular, chatClient := c.clientFor(a)
+	regular, chatClient := c.clientPairFor(a)
 	client := regular
 	if chat {
 		client = chatClient
 	}
+	// 按凭据再分一层连接池（上游 #324）：同一出口 / 同一上游主机下，两个账号绝不
+	// 共用一条 TCP/TLS，否则一条连接上会先后出现两个 Authorization（见 connpool.go）。
+	// 直连账号靠这一层隔离；经代理的账号下面还会按 (节点, 凭据) 再分一池。
+	client = c.clientFor(client, a)
 	prepared := applyOfficialHead(req)
 	if c.ProxyPool == nil || a == nil {
 		return client.Do(prepared)
 	}
-	return c.ProxyPool.Do(client, prepared, a.UID, a.Realm())
+	// 代理池同样要按凭据分池：同一节点上两个账号共用一条 TCP 也是身份泄漏。
+	return c.ProxyPool.Do(client, prepared, a.UID, a.Realm(), credKey(a))
 }
