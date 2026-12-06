@@ -507,21 +507,27 @@ func main() {
 	// 模型白名单（issue #68）：启动时归一化一次，快照只读持有。
 	allowedModels, allowlistEnabled := livecfg.NormalizeAllowedModels(cfg.Models.Allowed)
 	live := livecfg.New(livecfg.Snapshot{
-		APIKey:                    cfg.APIKey,
-		SoftCooldown:              cfg.SoftRateDur,
-		SanitizeFingerprints:      cfg.Features.SanitizeBlacklistFingerprints,
-		EmbeddingsEnabled:         cfg.Features.EmbeddingsEnabled,
-		TTSEnabled:                cfg.Features.TTSEnabled,
-		ASREnabled:                cfg.Features.ASREnabled,
-		NarrationOff:              !cfg.Features.NarrationEnabled,
-		LoginBindOff:              !cfg.Features.LoginBindProxy,
-		ImportAutoBindOff:         !cfg.Panel.ImportAutoBindProxy,
-		ImportAutoBindMaxPerProxy: cfg.Panel.ImportAutoBindMaxPerProxy,
-		WatermarkStripEnabled:     cfg.Features.WatermarkStripEnabled,
-		ThreeDEnabled:             cfg.Features.ThreeDEnabled,
-		RecordClientInfo:          cfg.Logging.RequestClientInfo,
-		RecordContext:             cfg.Logging.RequestArchiveContext,
-		HiddenModels:              livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
+		APIKey:                         cfg.APIKey,
+		SoftCooldown:                   cfg.SoftRateDur,
+		SanitizeFingerprints:           cfg.Features.SanitizeBlacklistFingerprints,
+		EmbeddingsEnabled:              cfg.Features.EmbeddingsEnabled,
+		TTSEnabled:                     cfg.Features.TTSEnabled,
+		ASREnabled:                     cfg.Features.ASREnabled,
+		NarrationOff:                   !cfg.Features.NarrationEnabled,
+		LoginBindOff:                   !cfg.Features.LoginBindProxy,
+		ImportAutoBindOff:              !cfg.Panel.ImportAutoBindProxy,
+		ImportAutoBindMaxPerProxy:      cfg.Panel.ImportAutoBindMaxPerProxy,
+		ProxyAutoRebindOff:             !cfg.Panel.ProxyAutoRebind,
+		ProxyAutoRebindMaxPerProxy:     cfg.Panel.ProxyAutoRebindMaxPerProxy,
+		ProxyAutoRebindIntervalSeconds: cfg.Panel.ProxyAutoRebindIntervalSeconds,
+		ProxyAutoRebindLatencyMS:       cfg.Panel.ProxyAutoRebindLatencyMS,
+		ProxyAutoRebindMaxPerRound:     cfg.Panel.ProxyAutoRebindMaxPerRound,
+		ProxyAutoRebindCooldownSeconds: cfg.Panel.ProxyAutoRebindCooldownSeconds,
+		WatermarkStripEnabled:          cfg.Features.WatermarkStripEnabled,
+		ThreeDEnabled:                  cfg.Features.ThreeDEnabled,
+		RecordClientInfo:               cfg.Logging.RequestClientInfo,
+		RecordContext:                  cfg.Logging.RequestArchiveContext,
+		HiddenModels:                   livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
 		// 模型白名单（issue #68）：归一化集合 + 启用标志；空配置 = 不启用。
 		AllowedModels:    allowedModels,
 		AllowlistEnabled: allowlistEnabled,
@@ -768,6 +774,8 @@ func main() {
 	// POST /panel/api/accounts/reload 给脚本用；间隔 0s 时只保留手动接口。
 	pn.SetReloadConfig(cfg.ReloadIntervalDur, cfg.Accounts.ReloadDeleteConfirm)
 	go pn.ReloadLoop(ctx.Done())
+	// 死节点自动换绑：号钉住的代理节点被判死时把它搬到健康节点（panel.proxy_auto_rebind_*）。
+	go pn.StartProxyAutoRebind(ctx.Done())
 	// 账号后台任务（taskjobs）：状态与主 state 同目录，重启后自动恢复未完成作业。
 	if err := pn.StartTaskJobs(ctx, stateSibling(cfg.StateFile, "task-jobs.json")); err != nil {
 		p.Flush() // Fatal 绕过 defer：至少把池状态落盘再退
@@ -1175,21 +1183,27 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 白名单同步重建（issue #68）：面板保存 models.allowed 后即时生效。
 	newAllowedModels, newAllowlistEnabled := livecfg.NormalizeAllowedModels(newCfg.Models.Allowed)
 	live.Store(livecfg.Snapshot{
-		APIKey:                    newCfg.APIKey,
-		SoftCooldown:              newCfg.SoftRateDur,
-		SanitizeFingerprints:      newCfg.Features.SanitizeBlacklistFingerprints,
-		EmbeddingsEnabled:         newCfg.Features.EmbeddingsEnabled,
-		TTSEnabled:                newCfg.Features.TTSEnabled,
-		ASREnabled:                newCfg.Features.ASREnabled,
-		NarrationOff:              !newCfg.Features.NarrationEnabled,
-		LoginBindOff:              !newCfg.Features.LoginBindProxy,
-		ImportAutoBindOff:         !newCfg.Panel.ImportAutoBindProxy,
-		ImportAutoBindMaxPerProxy: newCfg.Panel.ImportAutoBindMaxPerProxy,
-		WatermarkStripEnabled:     newCfg.Features.WatermarkStripEnabled,
-		ThreeDEnabled:             newCfg.Features.ThreeDEnabled,
-		RecordClientInfo:          newCfg.Logging.RequestClientInfo,
-		RecordContext:             newCfg.Logging.RequestArchiveContext,
-		HiddenModels:              livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
+		APIKey:                         newCfg.APIKey,
+		SoftCooldown:                   newCfg.SoftRateDur,
+		SanitizeFingerprints:           newCfg.Features.SanitizeBlacklistFingerprints,
+		EmbeddingsEnabled:              newCfg.Features.EmbeddingsEnabled,
+		TTSEnabled:                     newCfg.Features.TTSEnabled,
+		ASREnabled:                     newCfg.Features.ASREnabled,
+		NarrationOff:                   !newCfg.Features.NarrationEnabled,
+		LoginBindOff:                   !newCfg.Features.LoginBindProxy,
+		ImportAutoBindOff:              !newCfg.Panel.ImportAutoBindProxy,
+		ImportAutoBindMaxPerProxy:      newCfg.Panel.ImportAutoBindMaxPerProxy,
+		ProxyAutoRebindOff:             !newCfg.Panel.ProxyAutoRebind,
+		ProxyAutoRebindMaxPerProxy:     newCfg.Panel.ProxyAutoRebindMaxPerProxy,
+		ProxyAutoRebindIntervalSeconds: newCfg.Panel.ProxyAutoRebindIntervalSeconds,
+		ProxyAutoRebindLatencyMS:       newCfg.Panel.ProxyAutoRebindLatencyMS,
+		ProxyAutoRebindMaxPerRound:     newCfg.Panel.ProxyAutoRebindMaxPerRound,
+		ProxyAutoRebindCooldownSeconds: newCfg.Panel.ProxyAutoRebindCooldownSeconds,
+		WatermarkStripEnabled:          newCfg.Features.WatermarkStripEnabled,
+		ThreeDEnabled:                  newCfg.Features.ThreeDEnabled,
+		RecordClientInfo:               newCfg.Logging.RequestClientInfo,
+		RecordContext:                  newCfg.Logging.RequestArchiveContext,
+		HiddenModels:                   livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 		// 白名单热生效：与 HiddenModels 同一条快照重建通路（issue #68）。
 		AllowedModels:    newAllowedModels,
 		AllowlistEnabled: newAllowlistEnabled,

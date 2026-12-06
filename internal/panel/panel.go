@@ -149,6 +149,11 @@ type Panel struct {
 	loginMu sync.Mutex
 	logins  map[string]loginSession
 
+	// rebindMu/rebindLast 自动换绑的冷却记录（uid → 上次换绑时刻），见 proxyautorebind.go。
+	// 只为「别在节点抖动时来回横跳」：同一个号冷却期内不再搬第二次。
+	rebindMu   sync.Mutex
+	rebindLast map[string]time.Time
+
 	// quotaScanRun 手动触发的运行态（见 quotascan.go）。
 	qsRun quotaScanRunState
 

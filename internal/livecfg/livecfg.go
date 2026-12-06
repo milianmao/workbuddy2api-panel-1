@@ -37,6 +37,24 @@ type Snapshot struct {
 	// ImportAutoBindMaxPerProxy 自动绑定时单个节点允许绑定的账号上限
 	// （panel.import_auto_bind_max_per_proxy）；<=0 = 未配置，调用方回退 5。
 	ImportAutoBindMaxPerProxy int
+	// ProxyAutoRebindOff 「号钉住的代理节点被判死时自动换到健康节点」是否被关闭
+	// （panel.proxy_auto_rebind 取反）。取反同 NarrationOff：零值 = 开启。
+	ProxyAutoRebindOff bool
+	// ProxyAutoRebindMaxPerProxy 换绑目标节点的账号上限
+	// （panel.proxy_auto_rebind_max_per_proxy）；<=0 = 未配置，调用方回退 5。
+	ProxyAutoRebindMaxPerProxy int
+	// ProxyAutoRebindIntervalSeconds 扫描间隔（panel.proxy_auto_rebind_interval_seconds）；
+	// <=0 回退 300。
+	ProxyAutoRebindIntervalSeconds int
+	// ProxyAutoRebindLatencyMS 目标节点延迟上限（panel.proxy_auto_rebind_latency_ms）；
+	// <=0 回退 1300。
+	ProxyAutoRebindLatencyMS int
+	// ProxyAutoRebindMaxPerRound 每轮最多换几个号（panel.proxy_auto_rebind_max_per_round）；
+	// <=0 回退 3。一次全搬完会让出口 IP 集体跳变，所以有额度。
+	ProxyAutoRebindMaxPerRound int
+	// ProxyAutoRebindCooldownSeconds 同一个号两次换绑之间的冷却
+	// （panel.proxy_auto_rebind_cooldown_seconds）；<=0 回退 900（15 分钟），防振荡。
+	ProxyAutoRebindCooldownSeconds int
 	// WatermarkStripEnabled 实验特性「水印裁切」总开关（features.watermark_strip_enabled）；
 	// 默认 false，面板保存后热生效。
 	WatermarkStripEnabled bool

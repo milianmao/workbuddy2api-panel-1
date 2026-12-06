@@ -57,6 +57,25 @@ type Config struct {
 		// 5 的依据：43 个机场节点只对应约 30 个 distinct 出口 IP，一个出口上堆太多号会
 		// 一起进风控；节点级留余量后，选点还会按出口 IP 二次摊开。<=0 回落 5，上限 50。
 		ImportAutoBindMaxPerProxy int `json:"import_auto_bind_max_per_proxy"`
+
+		// ProxyAutoRebind 号钉住的代理节点被判死（unhealthy / 停用 / 已删）时，自动把它
+		// 换到一个健康节点，缺省 true。
+		//
+		// 为什么要它：固定绑定是「这个号永远从这个出口出去」的承诺，而机场节点会死
+		// （换订阅、中转抖动、单机宕机）。节点一死，钉在它上面的号既不接单（选号侧的
+		// 出口判据会跳过它），后台任务（余额/签到/活跃）也全打不出去——人工换绑能救，
+		// 但抖动是常态，靠人盯不住。换绑会改变该号的出口 IP，这是刻意的（换 IP 即目的）。
+		ProxyAutoRebind bool `json:"proxy_auto_rebind"`
+		// ProxyAutoRebindMaxPerProxy 换绑目标节点的绑定上限，缺省 5（同导入自动绑定）。
+		ProxyAutoRebindMaxPerProxy int `json:"proxy_auto_rebind_max_per_proxy"`
+		// ProxyAutoRebindIntervalSeconds 扫描间隔秒，缺省 300（下限 30）。
+		ProxyAutoRebindIntervalSeconds int `json:"proxy_auto_rebind_interval_seconds"`
+		// ProxyAutoRebindLatencyMS 目标节点延迟上限（毫秒），缺省 1300；0 = 不限。
+		ProxyAutoRebindLatencyMS int `json:"proxy_auto_rebind_latency_ms"`
+		// ProxyAutoRebindMaxPerRound 每轮最多换绑几个号，缺省 3。
+		ProxyAutoRebindMaxPerRound int `json:"proxy_auto_rebind_max_per_round"`
+		// ProxyAutoRebindCooldownSeconds 同一个号的换绑冷却秒，缺省 900，防来回振荡。
+		ProxyAutoRebindCooldownSeconds int `json:"proxy_auto_rebind_cooldown_seconds"`
 	} `json:"panel"`
 
 	Update struct {
@@ -896,6 +915,14 @@ func Default() *Config {
 	// 导入后自动绑定代理（缺省开）+ 每节点绑定上限（缺省 5，见 panel 段注释）。
 	c.Panel.ImportAutoBindProxy = true
 	c.Panel.ImportAutoBindMaxPerProxy = 5
+	// 死节点自动换绑（缺省开）：5 分钟一轮、每轮最多 3 个、目标节点 ≤1300ms、
+	// 同一个号 15 分钟内不重复搬（节点抖动时不来回横跳）。
+	c.Panel.ProxyAutoRebind = true
+	c.Panel.ProxyAutoRebindMaxPerProxy = 5
+	c.Panel.ProxyAutoRebindIntervalSeconds = 300
+	c.Panel.ProxyAutoRebindLatencyMS = 1300
+	c.Panel.ProxyAutoRebindMaxPerRound = 3
+	c.Panel.ProxyAutoRebindCooldownSeconds = 900
 	c.Update.AutoTime = "04:00"
 	// 账号目录热重载（issue #199）：默认 10s 轮询、连续 2 次确认才删。
 	c.Accounts.ReloadInterval = "10s"
@@ -1364,6 +1391,31 @@ func (c *Config) normalize() error {
 	}
 	if c.Panel.ImportAutoBindMaxPerProxy > 50 {
 		c.Panel.ImportAutoBindMaxPerProxy = 50
+	}
+	// 自动换绑的数值项：非正数回落缺省，避免「填 0 变成每轮无限」这类误配。
+	if c.Panel.ProxyAutoRebindMaxPerProxy <= 0 {
+		c.Panel.ProxyAutoRebindMaxPerProxy = 5
+	}
+	if c.Panel.ProxyAutoRebindMaxPerProxy > 50 {
+		c.Panel.ProxyAutoRebindMaxPerProxy = 50
+	}
+	if c.Panel.ProxyAutoRebindIntervalSeconds <= 0 {
+		c.Panel.ProxyAutoRebindIntervalSeconds = 300
+	}
+	if c.Panel.ProxyAutoRebindIntervalSeconds < 30 {
+		c.Panel.ProxyAutoRebindIntervalSeconds = 30
+	}
+	if c.Panel.ProxyAutoRebindLatencyMS < 0 {
+		c.Panel.ProxyAutoRebindLatencyMS = 0
+	}
+	if c.Panel.ProxyAutoRebindMaxPerRound <= 0 {
+		c.Panel.ProxyAutoRebindMaxPerRound = 3
+	}
+	if c.Panel.ProxyAutoRebindMaxPerRound > 50 {
+		c.Panel.ProxyAutoRebindMaxPerRound = 50
+	}
+	if c.Panel.ProxyAutoRebindCooldownSeconds <= 0 {
+		c.Panel.ProxyAutoRebindCooldownSeconds = 900
 	}
 	if c.Watchdog.IntervalSeconds <= 0 {
 		c.Watchdog.IntervalSeconds = 3600
