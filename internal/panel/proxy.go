@@ -479,6 +479,48 @@ type proxyView struct {
 	ProxyOK  bool
 	// ProxyID 固定出口时是节点 id（前端绑定弹窗的预选值）；direct/random 为空。
 	ProxyID string
+	// ProxyState 出口节点当前的可用性：healthy / unhealthy / pending / disabled /
+	// missing（绑定指向已删节点）/ direct（显式直连）。前端靠它上色——
+	// 绿=可用，黄=还没探测过，红=不通或已停用。proxy_ok 只表示「节点启用且存在」，
+	// 不反映探测结论，所以这一格不能复用 proxy_ok。
+	ProxyState string
+	// ProxyLatency 该节点最近一次成功探测的延迟（ms）；0 = 没测过。
+	ProxyLatency int64
+	// ProxyError 该节点最近一次失败原因（截断，只用于 hover 提示「为什么红」）。
+	ProxyError string
+}
+
+// proxyNodeState 单节点的可用性快照（overview 上色用）。
+type proxyNodeState struct {
+	Status    string
+	Latency   int64
+	LastError string
+}
+
+// proxyNodeStates 节点 id → 可用性。口径与 /panel/api/proxies 的 status 完全一致：
+// 停用优先（disabled），其次探测结论，从没测过算 pending。
+func (p *Panel) proxyNodeStates(snap proxypool.Snapshot) map[string]proxyNodeState {
+	out := make(map[string]proxyNodeState, len(snap.Proxies))
+	for _, v := range snap.Proxies {
+		st := v.Status
+		if st == "" {
+			st = "pending"
+		}
+		if !v.Enabled {
+			st = "disabled"
+		}
+		out[v.ID] = proxyNodeState{Status: st, Latency: v.LatencyMS, LastError: v.LastError}
+	}
+	return out
+}
+
+// clipErr 截断错误串：节点报错可能带整段 TLS / HTTP 状态行，hover 提示不需要全文。
+func clipErr(s string) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= 120 {
+		return string(r)
+	}
+	return string(r[:120]) + "…"
 }
 
 // accountProxyViews 批量解出账号的 proxy_tag/proxy_ok（overview 注入用）。
@@ -503,15 +545,20 @@ func (p *Panel) proxyNodeTags(snap proxypool.Snapshot) (map[string]string, map[s
 func (p *Panel) accountProxyViews(snap proxypool.Snapshot) map[string]proxyView {
 	views := map[string]proxyView{}
 	tags, enabled := p.proxyNodeTags(snap)
+	states := p.proxyNodeStates(snap)
 	for uid, b := range snap.Bindings {
 		switch b.Mode {
 		case "direct":
-			views[uid] = proxyView{ProxyTag: "直连"}
+			views[uid] = proxyView{ProxyTag: "直连", ProxyState: "direct"}
 		case "fixed":
 			if tag, ok := tags[b.ProxyID]; ok {
-				views[uid] = proxyView{ProxyTag: tag, ProxyOK: enabled[b.ProxyID], ProxyID: b.ProxyID}
+				v := proxyView{ProxyTag: tag, ProxyOK: enabled[b.ProxyID], ProxyID: b.ProxyID}
+				if ns, ok := states[b.ProxyID]; ok {
+					v.ProxyState, v.ProxyLatency, v.ProxyError = ns.Status, ns.Latency, clipErr(ns.LastError)
+				}
+				views[uid] = v
 			} else {
-				views[uid] = proxyView{ProxyTag: "节点已删除"}
+				views[uid] = proxyView{ProxyTag: "节点已删除", ProxyState: "missing"}
 			}
 		}
 	}
@@ -525,10 +572,12 @@ func (p *Panel) overviewAccounts() []accountOverview {
 	var snap proxypool.Snapshot
 	var tags map[string]string
 	var enabled map[string]bool
+	var states map[string]proxyNodeState
 	if p.cfg.ProxyPool != nil {
 		snap = p.cfg.ProxyPool.Snapshot()
 		views = p.accountProxyViews(snap)
 		tags, enabled = p.proxyNodeTags(snap)
+		states = p.proxyNodeStates(snap)
 	}
 	var credits map[string]usage.DayCredits
 	if p.cfg.Usage != nil {
@@ -544,6 +593,9 @@ func (p *Panel) overviewAccounts() []accountOverview {
 			item.ProxyTag = v.ProxyTag
 			item.ProxyOK = v.ProxyOK
 			item.ProxyID = v.ProxyID
+			item.ProxyState = v.ProxyState
+			item.ProxyLatency = v.ProxyLatency
+			item.ProxyError = v.ProxyError
 		}
 		// 没有账号级绑定 → 按 realm 默认出口显示（issue #39 P3）。不补这一段，
 		// 「分区默认 = 直连」的账号在面板上依旧写「随机」，又是一次文案骗人。
@@ -552,10 +604,15 @@ func (p *Panel) overviewAccounts() []accountOverview {
 				switch rb.Mode {
 				case "direct":
 					item.ProxyTag, item.ProxyOK, item.ProxyRealm = "直连", true, item.Realm
+					item.ProxyState = "direct"
 				case "fixed":
 					if tag, ok := tags[rb.ProxyID]; ok {
 						item.ProxyTag, item.ProxyOK = tag, enabled[rb.ProxyID]
 						item.ProxyRealm = item.Realm
+						if ns, ok := states[rb.ProxyID]; ok {
+							item.ProxyState, item.ProxyLatency = ns.Status, ns.Latency
+							item.ProxyError = clipErr(ns.LastError)
+						}
 					}
 				}
 			}
@@ -581,6 +638,11 @@ type accountOverview struct {
 	pool.Status
 	ProxyTag string `json:"proxy_tag,omitempty"`
 	ProxyOK  bool   `json:"proxy_ok"`
+	// ProxyState / ProxyLatency / ProxyError 供账号行「代理」格上色：
+	// healthy 绿、pending 黄、unhealthy/disabled/missing 红。
+	ProxyState   string `json:"proxy_state,omitempty"`
+	ProxyLatency int64  `json:"proxy_latency,omitempty"`
+	ProxyError   string `json:"proxy_error,omitempty"`
 	// ProxyRealm 非空表示这行的出口来自 realm 默认（账号本身没绑定）：前端加「默认」角标。
 	ProxyRealm       string   `json:"proxy_realm,omitempty"`
 	CreditsUsedToday *float64 `json:"credits_used_today,omitempty"`

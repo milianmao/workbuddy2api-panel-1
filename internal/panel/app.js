@@ -887,8 +887,7 @@ async function saveDailyQuota() {
   }
 }
 
-/* proxyCell 账号行的「代理」格：绑定且有效 → 节点名小标签；绑定但节点被**停用**
-   （proxy_ok=false）→ 警示色 + 「已停用」，title 说明处置办法；未绑定 → 灰字「随机」。
+/* proxyCell 账号行的「代理」格：绿=出口节点可用，黄=还没探测过，红=不通/已停用/节点被删。
    「随机」不是直连：未绑定 = 在上游 selectLocked 的 random 分支里挑健康节点，只有显式
    mode:"direct" 才是本机出口。删节点时后端经回调解绑，账号回落随机（proxy_tag 为空）。
    数据来自 overview 的 proxy_id / proxy_tag / proxy_ok；旧数据缺字段时一律按未绑定显示。 */
@@ -896,13 +895,30 @@ function proxyCell(s) {
   if (!s || !s.proxy_tag) {
     return '<span class="proxy-random" title="未绑定节点，且所在分区没有默认出口：在池内健康节点间随机出口（不是直连）">随机</span>';
   }
-  const bad = s.proxy_ok === false;
-  const tip = bad
-    ? '出口节点已停用，请求会直接失败（fail-closed，不会回落随机或直连）；请重新绑定，或到「代理池」重新启用该节点'
-    : (s.proxy_realm ? '来自「分区默认出口」（账号本身没单独绑定）：' : '当前出口代理：') + s.proxy_tag;
+  /* 上色口径（用户 2026-12-08：红色代表不行，绿色代表可用）：
+     healthy → 绿（.proxy-tag 默认色）／pending → 黄（.warn）／
+     unhealthy / disabled / missing → 红（.bad）。
+     proxy_ok 只表示「节点存在且启用」，不反映探测结论，所以只看 proxy_state；
+     旧数据没有 proxy_state 时退回 proxy_ok：false 按红，true 按绿。 */
+  const st = String(s.proxy_state || (s.proxy_ok === false ? 'disabled' : 'healthy'));
+  const bad = st === 'unhealthy' || st === 'disabled' || st === 'missing' || s.proxy_ok === false;
+  const warn = !bad && st === 'pending';
+  const suffix = st === 'unhealthy' ? ' 不通'
+    : st === 'disabled' ? ' 已停用'
+    : warn ? ' 未探测' : '';
+  const lat = Number(s.proxy_latency || 0);
+  const why = st === 'unhealthy' ? '出口节点探测异常：选号时会跳过这条出口（本号暂时用不上）'
+    : st === 'disabled' ? '出口节点已停用，请求会直接失败（fail-closed，不会回落随机或直连）；请重新绑定，或到「代理池」重新启用该节点'
+    : st === 'missing' ? '绑定的节点已被删除，请求会直接失败；请重新绑定'
+    : st === 'direct' ? '显式直连（本机出口）'
+    : warn ? '出口节点还没探测过（未知，不等于不可用）'
+    : '出口节点可用';
+  const tip = why + '：' + (s.proxy_realm ? '来自「分区默认出口」 ' : '') + s.proxy_tag +
+    (lat > 0 ? ' · ' + lat + ' ms' : '') +
+    (s.proxy_error ? ' · 最近错误：' + s.proxy_error : '');
   const badge = s.proxy_realm ? ' <span class="tag mute" title="来自代理池页的「分区默认出口」">默认</span>' : '';
-  return '<span class="proxy-tag' + (bad ? ' bad' : '') + '" title="' + esc(tip) + '">' +
-    esc(s.proxy_tag) + (bad ? ' 已停用' : '') + badge + '</span>';
+  return '<span class="proxy-tag' + (bad ? ' bad' : warn ? ' warn' : '') + '" title="' + esc(tip) + '">' +
+    '<i class="pd"></i>' + esc(s.proxy_tag) + suffix + badge + '</span>';
 }
 
 /* 账号池「多选 + 排序」的模块状态。
@@ -6695,7 +6711,9 @@ function renderProxies(list) {
   }
   tb.innerHTML = rows.map(p => {
     const on = !!p.enabled;
-    return '<tr' + (on ? '' : ' class="off"') + '>' +
+    /* 停用 → 灰行；启用但被探测判死 → 红行（用户要求「红色代表不行」）。 */
+    const dead = on && String(p.status || '') === 'unhealthy';
+    return '<tr' + (on ? (dead ? ' class="dead"' : '') : ' class="off"') + '>' +
       '<td class="pick"><input type="checkbox" class="pk" data-p="' + esc(p.id) + '"' + (proxySel.has(p.id) ? ' checked' : '') + ' aria-label="选择该节点"></td>' +
       '<td class="who"><div class="nm">' + esc(p.tag || '(未命名)') + '</div>' + proxyExitNote(p) + '</td>' +
       '<td>' + esc(p.type || '—') + '</td>' +
@@ -6703,7 +6721,7 @@ function renderProxies(list) {
       '<td>' + esc(subNameOf(p.sub_id)) + '</td>' +
       '<td class="num">' + (p.accounts || 0) + '</td>' +
       '<td class="num">' + proxyLatencyHtml(p) + '</td>' +
-      '<td>' + (on ? '<span class="tag ok">启用</span>' : '<span class="tag mute">停用</span>') + '</td>' +
+      '<td>' + proxyStateTag(p) + '</td>' +
       '<td class="acts"><div class="acts-inner auto">' +
         '<button class="xs ghost" data-a="test" data-p="' + esc(p.id) + '" title="对该节点测一次延迟">测试</button>' +
         '<button class="xs ghost" data-a="toggle" data-p="' + esc(p.id) + '">' + (on ? '停用' : '启用') + '</button>' +
@@ -6711,6 +6729,21 @@ function renderProxies(list) {
       '</div></td></tr>';
   }).join('');
   syncProxySel();
+}
+
+/* proxyStateTag 节点可用性色块（用户要求：绿=可用，红=不行）：
+   healthy 绿「可用」／unhealthy 红「不通」（title 带最近错误）／
+   停用 灰「停用」／检测中 灰「检测中」／从没测过 黄「未探测」。 */
+function proxyStateTag(p) {
+  const on = !!(p && p.enabled);
+  const st = String((p && p.status) || '');
+  if (!on) return '<span class="tag mute" title="节点已停用，不参与选路">停用</span>';
+  if (st === 'healthy') return '<span class="tag ok" title="最近一次探测通过">可用</span>';
+  if (st === 'unhealthy') {
+    return '<span class="tag bad" title="' + esc('探测失败' + (p.last_error ? '：' + p.last_error : '')) + '">不通</span>';
+  }
+  if (p && p.checking) return '<span class="tag mute" title="正在测速">检测中</span>';
+  return '<span class="tag warn" title="还没探测过（未知，不等于不可用）">未探测</span>';
 }
 
 /* proxyExitNote 出口画像（国家 / 住宅或机房 / ISP / ASN）。全空 = 不知道，不是「没问题」，

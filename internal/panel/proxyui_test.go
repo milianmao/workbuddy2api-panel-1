@@ -233,6 +233,33 @@ assert.ok(!tb.innerHTML.includes('已失效'), '口径统一为「已停用」�
 ctx.renderAccounts([]);
 const col = /colspan="(\d+)"/.exec(tb.innerHTML);
 assert.ok(col && Number(col[1]) === thCount, '空态 colspan 应等于表头列数 ' + thCount + '，得到 ' + (col && col[1]));
+// 上色口径（用户 2026-12-08：红色代表不行，绿色代表可用）：proxy_ok 只表示
+// 「节点存在且启用」，判死的节点照样是 true，所以必须看 proxy_state。
+// 判死（启用但探测不通）→ 红 + 「不通」。
+ctx.renderAccounts([{ uid: 'a', proxy_tag: 'HK-01', proxy_ok: true, proxy_state: 'unhealthy', credits: 5, credits_total: 10 }]);
+assert.ok(tb.innerHTML.includes('proxy-tag bad'), '判死节点应为红色');
+assert.ok(tb.innerHTML.includes('不通'), '判死节点应标「不通」');
+assert.ok(!tb.innerHTML.includes('已停用'), '判死 ≠ 停用，文案不能混');
+
+// 还没探测过 → 黄 + 「未探测」（未知不等于不可用，不能直接判红）。
+ctx.renderAccounts([{ uid: 'a', proxy_tag: 'HK-01', proxy_ok: true, proxy_state: 'pending', credits: 5, credits_total: 10 }]);
+assert.ok(tb.innerHTML.includes('proxy-tag warn'), '未探测节点应为黄色');
+assert.ok(tb.innerHTML.includes('未探测'), '未探测节点应标「未探测」');
+
+// 探测通过 → 默认绿，且延迟进 hover 提示。
+ctx.renderAccounts([{ uid: 'a', proxy_tag: 'HK-01', proxy_ok: true, proxy_state: 'healthy', proxy_latency: 128, credits: 5, credits_total: 10 }]);
+assert.ok(tb.innerHTML.includes('class="proxy-tag"'), '健康节点用默认绿色');
+assert.ok(!tb.innerHTML.includes('proxy-tag bad') && !tb.innerHTML.includes('proxy-tag warn'), '健康节点不该带警示色');
+assert.ok(tb.innerHTML.includes('128 ms'), '健康节点的 title 应带延迟');
+
+// 判死的节点还要把原因带进 title，否则只有颜色没有「为什么」。
+ctx.renderAccounts([{ uid: 'a', proxy_tag: 'HK-01', proxy_ok: true, proxy_state: 'unhealthy', proxy_error: 'dial tcp timeout', credits: 5, credits_total: 10 }]);
+assert.ok(tb.innerHTML.includes('为什么') || tb.innerHTML.includes('最近错误'), '判死节点 title 应带最近错误');
+assert.ok(tb.innerHTML.includes('dial tcp timeout'), '最近错误应原样进 title');
+
+// 红色圆点跟着标签色走（一眼扫过去不用读字）。
+assert.ok(tb.innerHTML.includes('class="pd"'), '代理标签应带状态圆点');
+
 console.log('proxy accounts column passed');
 `)
 }
