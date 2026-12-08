@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -486,6 +487,15 @@ type Config struct {
 		// （别名不能绕过黑名单）。响应/日志/账本按实际生效模型名口径。
 		// 面板保存后经 livecfg 热生效，无需重启。
 		Aliases []string `json:"aliases"`
+		// BareRealm 裸名域偏好（issue #320）："" / "cn" = 裸名固定走 cn 域（现状，
+		// 默认值零变化）；"global" = global 有健康号**且**该域目录里确有这个模型
+		// 才走 global，否则回 cn；"auto" = 两域目录都已知时按「可接号数」取多，
+		// 平手回 cn。目录未知（未探测/探测失败）的域不参与选择，一律退回 cn——
+		// 宁可回到现状，也不把裸名打到没有这个模型的域上（上游回请求级 4xx，
+		// 换号也没用）。只作用于 chat 主路径（/v1/chat/completions、/v1/messages、
+		// /v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀与别名目标
+		// 永远不被改写。面板保存后经 livecfg 热生效，无需重启。
+		BareRealm string `json:"bare_realm"`
 	} `json:"models"`
 
 	// Security 入站访问控制（issue #244）。
@@ -850,8 +860,20 @@ func migrateAuthFiles(src, dst string) authMigration {
 
 // migrateLegacyAuths 兼容程序目录 ./auths、%APPDATA%\auths 以及
 // %APPDATA%\workbuddy2api\auths 三个旧位置。
+//
+// 只跑一次（issue #336）：旧目录里的原件按设计保留，所以「看目标不存在就拷」这个
+// 判据会让面板里删掉的号在下次启动被旧目录里那份重新拷回来——用户看到的是
+// 「移除的账号过一会自己复活」。迁移的语义是「升级时搬一次家」，不是「每次启动都
+// 拿旧目录补齐」，因此成功后落一个标记，之后一律跳过。
 func migrateLegacyAuths(dst string) authMigration {
 	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" {
+		return authMigration{}
+	}
+	if dst == "" {
+		return authMigration{}
+	}
+	marker := filepath.Join(dst, legacyMigrationMarker)
+	if _, err := os.Stat(marker); err == nil {
 		return authMigration{}
 	}
 	var total authMigration
@@ -860,8 +882,21 @@ func migrateLegacyAuths(dst string) authMigration {
 		total.found += r.found
 		total.failed += r.failed
 	}
+	// 有文件没迁成就先不落标记：下次启动还要再试（迁移失败时 applyAuthDirDefault
+	// 本来也会保持旧目录，两者口径一致）。
+	if total.failed == 0 {
+		if err := os.MkdirAll(dst, 0o700); err == nil {
+			if err := safefile.Write(marker, []byte("legacy auths migrated; delete this file to re-run migration\n"), 0o600); err != nil {
+				log.Printf("WARN: 写迁移标记 %s 失败: %v（下次启动会再迁移一次）", marker, err)
+			}
+		}
+	}
 	return total
 }
+
+// legacyMigrationMarker 迁移完成标记文件名（落在新账号目录里，不匹配 workbuddy*.json，
+// 不会被当成账号文件）。要重新迁移时删掉它即可。
+const legacyMigrationMarker = ".legacy-auths-migrated"
 
 // applyAuthDirDefault 把旧默认目录升级到 %APPDATA%\workbuddy2api。
 // 显式配置或 WB2A_AUTH_DIR 覆盖的值一律不动。迁移失败时保持原 AuthDir，
@@ -1062,6 +1097,88 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// FillMissingConfigKeys 把「当前版本才有、用户 config.json 里没有」的配置项按默认值
+// 补写进去，返回补上的键路径（点分隔、已排序）。
+//
+// 为什么需要：Load 先铺 Default() 再解析文件，缺键在运行时本来就是默认值——行为一直
+// 是对的，只是升级后用户翻自己的 config.json 根本看不出多了哪些开关（issue #341，例
+// 子就是 pool.quota_scan_enabled）。这里只补缺的键：已有值一个字节不动（数字用
+// UseNumber 保住原字面量），用户手写的未知键原样保留，写盘走 safefile 原子替换并留
+// config.json.bak。什么都不缺时不重写文件（稳态零副作用）。
+func FillMissingConfigKeys(path string) ([]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := safefile.Read(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // 保住大整数/小数的原字面量，别经 float64 走一圈
+	cur := map[string]any{}
+	if err := dec.Decode(&cur); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	def, err := defaultConfigMap()
+	if err != nil {
+		return nil, err
+	}
+	added := mergeMissingKeys(cur, def, "")
+	if len(added) == 0 {
+		return nil, nil
+	}
+	sort.Strings(added)
+	out, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	if err := safefile.WriteKeep(path, out, 0o600); err != nil {
+		return nil, fmt.Errorf("write config: %w", err)
+	}
+	return added, nil
+}
+
+// defaultConfigMap 是「当前版本认识的配置项」及其默认值，口径同 WriteDefault
+// 生成起步配置（Default() + normalize 补齐展示值）。
+func defaultConfigMap() (map[string]any, error) {
+	c := Default()
+	_ = c.normalize() // Default() 全合法，这里只补 header/idle 超时之类的展示值
+	b, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("marshal default config: %w", err)
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("parse default config: %w", err)
+	}
+	return m, nil
+}
+
+// mergeMissingKeys 递归补缺，返回补上的键路径（点分隔）。
+func mergeMissingKeys(dst, def map[string]any, prefix string) []string {
+	var added []string
+	for k, v := range def {
+		p := prefix + k
+		have, ok := dst[k]
+		if !ok {
+			// 空 api_key 不补：文件里没这一项 = 不鉴权，塞个空串只会让人以为配过。
+			if p == "api_key" {
+				continue
+			}
+			dst[k] = v
+			added = append(added, p)
+			continue
+		}
+		dstMap, dOK := have.(map[string]any)
+		defMap, sOK := v.(map[string]any)
+		if dOK && sOK { // 两边都是对象才下钻；类型不对就当用户自定义，不碰
+			added = append(added, mergeMissingKeys(dstMap, defMap, p+".")...)
+		}
+	}
+	return added
 }
 
 // ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
@@ -1357,6 +1474,13 @@ func (c *Config) normalize() error {
 	var err error
 	if strings.TrimSpace(c.AuthDir) == "" {
 		c.AuthDir = defaultAuthDir()
+	}
+	// 裸名域偏好（issue #320）：写错的值静默跳过等于「配了不生效」，保存时就点名。
+	switch v := strings.ToLower(strings.TrimSpace(c.Models.BareRealm)); v {
+	case "", "cn", "global", "auto":
+		c.Models.BareRealm = v
+	default:
+		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
 	}
 	if err = c.normalizeThinking(); err != nil {
 		return err
@@ -1737,7 +1861,7 @@ func (c *Config) normalize() error {
 	case "identity":
 		c.Features.SanitizeBrandScope = "identity"
 	default:
-		return fmt.Errorf("features.sanitize_brand_scope: %q 非法（all = 所有消息角色；identity = 仅 system/developer）", c.Features.SanitizeBrandScope)
+		return fmt.Errorf("features.sanitize_brand_scope: %q 非法（all = 所有消息角色；identity = 仅 system/developer，工具描述两种档位都洗）", c.Features.SanitizeBrandScope)
 	}
 	if err := c.normalizeAlerting(); err != nil {
 		return err
