@@ -1386,8 +1386,9 @@ console.log('OK');`
 	}
 }
 
-// TestAppJSAccountCreditsNoProgressBar 账号池积分列只展示当前积分数字，不渲染进度条。
-func TestAppJSAccountCreditsNoProgressBar(t *testing.T) {
+// TestAppJSAccountCreditsWithProgressBar 账号池积分列展示「剩余/总额」并渲染进度条（本仓口径）。
+// 本仓的积分格是「剩余/总额 + 进度条」（上游 #332 把它去掉了，改名保留本仓口径）。
+func TestAppJSAccountCreditsWithProgressBar(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not installed; account credits bar test skipped")
@@ -1417,8 +1418,8 @@ vm.createContext(stubs);
 vm.runInContext('let lastAccountsList = []; let accRealmFilter = "all";\n' + src.slice(s, e) + '\nthis.render = renderAccounts;', stubs);
 stubs.render([{ uid: 'u1', nickname: 'N1', realm: 'cn', credits: 1234, credits_total: 5000, success_count: 1, err_total: 0, in_flight: 0 }]);
 const html = el('accBody').innerHTML;
-assert.ok(html.includes('<td class="cred"') && html.includes('<div class="n">1,234</div>'), 'expected formatted credits without total');
-assert.ok(!html.includes('class="bar"'), 'credits cell must not render progress bar');
+assert.ok(html.includes('<td class="cred"') && html.includes('<div class="n">1,234<span class="of">/5,000</span></div>'), 'expected 剩余/总额 in the credits cell');
+assert.ok(html.includes('class="bar"'), 'credits cell renders the 剩余/总额 progress bar（本仓特性）');
 console.log('OK');`
 	f, err := os.CreateTemp(t.TempDir(), "acccred-*.cjs")
 	if err != nil {
@@ -2686,6 +2687,8 @@ const ctx = {
   // 上游 e6dd088 的账号分组：这三个是 renderAccounts 里新增的模块级状态/函数，
   // 同样在切片之外。不注入，一进筛选或重绘下拉就是 ReferenceError。
   accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {},
+  // 上游 issue #338 的鉴权状态筛选：三个状态/函数同样在切片之外，缺了就 ReferenceError。
+  syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
 };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end) + helperSrc + '\nthis.renderAccounts = renderAccounts;', ctx);

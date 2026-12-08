@@ -186,7 +186,7 @@ const ctx = {
   accRealmFilter: 'all', lastAccountsList: [],
   // 上游 e6dd088 的账号分组：这三个是 renderAccounts 里新增的模块级状态/函数，
   // 同样在切片之外。不注入，一进筛选或重绘下拉就是 ReferenceError。
-  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {},
+  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
 };
 vm.createContext(ctx);
 // 「今日已用」列依赖 fmtCredit（切片外）：求值真实实现，避免复制格式化逻辑。

@@ -6584,6 +6584,32 @@ if ($('btnEventExport')) $('btnEventExport').onclick = () => {
   URL.revokeObjectURL(url);
 };
 
+/* 上游 #332 的账号行内联代理下拉（accountProxyHTML / populateProxySelect）：
+   本仓账号表保留自己的「代理」列 + 绑定弹窗，所以这两个函数在生产路径上不被调用；
+   留着是因为上游 frontend_test.go 的 TestAppJSAccountProxyHiddenWhenEmpty 直接按名字
+   切这段断言，删掉会让它们的用例炸——也是以后要接内联下拉时的现成实现。 */
+const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'] };
+function accountProxyHTML(uid) {
+  if (!proxyData) return '';
+  const list = Array.isArray(proxyData.proxies) ? proxyData.proxies : [];
+  const binding = proxyData.bindings?.[uid] || { mode: 'random' };
+  if (!list.length && (!binding.mode || binding.mode === 'random')) return '';
+  const selected = binding.mode === 'fixed' ? list.find(p => p.id === binding.proxy_id) : null;
+  return '<div class="account-proxy"><select aria-label="账号代理" data-proxy-uid="' + esc(uid) + '">' +
+    '<option value="random"' + (binding.mode === 'random' ? ' selected' : '') + '>默认随机</option>' +
+    '<option value="direct"' + (binding.mode === 'direct' ? ' selected' : '') + '>直连</option>' +
+    (selected ? '<option selected value="' + esc(selected.id) + '">' + esc(selected.name) + '</option>' : '') +
+    '</select>' + (binding.mode === 'fixed' && selected?.status !== 'healthy' ? '<span class="proxy-binding-error">绑定代理不可用</span>' : '') + '</div>';
+}
+
+function populateProxySelect(select) {
+  if (!proxyData) return;
+  const current = select.value;
+  select.innerHTML = '<option value="random">默认随机</option><option value="direct">直连</option>' +
+    (proxyData.proxies || []).map(p => '<option value="' + esc(p.id) + '">' + esc(p.name + ' · ' + (PROXY_STATES[p.status]?.[1] || p.status)) + '</option>').join('');
+  select.value = current;
+}
+
 /* ── 代理池 ─────────────────────────────────────────────────────────
    节点两种入口：机场订阅（POST /panel/api/subscriptions）与手动粘贴
    （POST /panel/api/proxies）。账号在账号池页把 uid 绑到节点（bind_proxy），

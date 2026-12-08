@@ -2,14 +2,13 @@ package proxypool
 
 import "testing"
 
-// TestSelectLockedAllowsPendingButSkipsDead 选路判据：只排除**被判死**的节点。
+// TestSelectLockedNeedsHealthyAndNoteTrafficRecovers 选路判据：只认探测确认 healthy 的节点。
 //
-// 这条判据原来是 == "healthy"，两个后果都在现场复现过：
-//   - 节点被探针判死的瞬间，钉在它上面的号 100% 报 no healthy proxy available，
-//     而且 do=0ms（请求根本没拨号），上层还不换号，于是连着刷 503；
-//   - 进程刚起来时所有节点都是 pending，要等 success_threshold 轮探测才转 healthy，
-//     每次重启都有约两分钟的「所有 fixed 号一律拒单」假死窗口。
-func TestSelectLockedAllowsPendingButSkipsDead(t *testing.T) {
+// 本仓 round-36 曾把判据放宽成「!= unhealthy」（pending 也放行）来躲重启后的假死窗口；
+// 那个窗口现在由上游 #340 的首轮探测屏障正面解决——route() 选不到就等这一轮探测回来
+// 再重选（上限 10s）。于是判据收回严格档：pending 一律不放行，交给屏障去等，
+// 不要把「还没探」dial 成 proxy request failed。
+func TestSelectLockedNeedsHealthyAndNoteTrafficRecovers(t *testing.T) {
 	m := testManager(t, "")
 	id := addProxy(t, m, "http://127.0.0.1:1/")
 	if err := m.Bind("u", Binding{Mode: "fixed", ProxyID: id}); err != nil {
@@ -20,9 +19,16 @@ func TestSelectLockedAllowsPendingButSkipsDead(t *testing.T) {
 		defer m.mu.Unlock()
 		return m.selectLocked("u", "cn")
 	}
-	// pending（没测过）：放行——没证据不等于判死
+	// pending（没测过）：不放行，等首轮探测（#340 的屏障负责等）
+	if _, ok, err := pick(); ok || !IsError(err) {
+		t.Fatalf("pending 节点不该放行（交给首轮探测屏障）: ok=%v err=%v", ok, err)
+	}
+	// 探测确认 healthy：放行
+	m.mu.Lock()
+	m.health[id] = health{status: "healthy"}
+	m.mu.Unlock()
 	if n, ok, err := pick(); err != nil || !ok || n.ID != id {
-		t.Fatalf("pending 节点应放行: %+v ok=%v err=%v", n, ok, err)
+		t.Fatalf("healthy 节点应放行: %+v ok=%v err=%v", n, ok, err)
 	}
 	// 判死：仍然拒绝（快速失败，交给上层换号；否则每个请求白等一次拨号超时）
 	m.mu.Lock()
