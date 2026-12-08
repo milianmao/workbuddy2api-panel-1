@@ -17,13 +17,13 @@ func TestStartupProbingRunsBeforePeriodicRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := string(src)
-	if n := strings.Count(all, "proxies.CheckAll(probeCtx)"); n != 1 {
+	if n := strings.Count(all, "proxySvc.CheckAll(probeCtx)"); n != 1 {
 		t.Fatalf("CheckAll 调用 %d 处，want 1", n)
 	}
-	if n := strings.Count(all, "proxies.Run(proxyCtx)"); n != 1 {
+	if n := strings.Count(all, "proxySvc.Run(proxyCtx)"); n != 1 {
 		t.Fatalf("Run 调用 %d 处，want 1（周期探测只在一个 goroutine 里起）", n)
 	}
-	if strings.Index(all, "proxies.Run(proxyCtx)") < strings.Index(all, "proxies.CheckAll(probeCtx)") {
+	if strings.Index(all, "proxySvc.Run(proxyCtx)") < strings.Index(all, "proxySvc.CheckAll(probeCtx)") {
 		t.Fatal("proxies.Run 出现在 CheckAll 之前：周期探测先把节点置 checking，CheckAll 秒返回，预热又跑在探测前")
 	}
 }

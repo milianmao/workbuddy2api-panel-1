@@ -765,13 +765,11 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 		if b.Mode == "fixed" && b.ProxyID != n.ID {
 			continue
 		}
-		// 只排除**被判死**的节点：healthy 与 pending（没测过）一律放行。
-		// 原来要求 == "healthy" 有两个当场可复现的恶果：①节点被探针判死的那一瞬间，
-		// 钉在它上面的号 100% 报 "no healthy proxy available"（do=0ms，请求根本没拨号）；
-		// ②进程刚起来时所有节点状态都是空的，要等 success_threshold 轮探测才转 healthy，
-		// 于是每次重启都有约两分钟「所有 fixed 号一律拒单」的假死窗口。
-		// 判死是证据，没测过不是证据。
-		if n.Enabled && m.health[n.ID].status != "unhealthy" {
+		// 只认**探测确认可用**的节点（上游 #340 的判据）。本仓 round-36 曾放宽成
+		// 「!= unhealthy」来躲重启后的假死窗口；现在那个窗口由 route() 的首轮探测屏障
+		// 正面解决（选不到就等这一轮探测回来再重选，上限 10s），所以收回放宽：
+		// 没测过的节点不再拿来试，避免把「还没探」dial 成「proxy request failed」。
+		if n.Enabled && m.health[n.ID].status == "healthy" {
 			count++
 			if rand.IntN(count) == 0 {
 				selected = n
@@ -835,6 +833,9 @@ func (m *Manager) EgressReady(uid, realm string) bool {
 		if n.ID != b.ProxyID {
 			continue
 		}
+		// 这里刻意比 selectLocked 宽：只排除「被判死/停用」。它是选号前置过滤，
+		// 放宽 pending 才能让 restart 后的号仍进候选，再由 #340 的首轮探测屏障在
+		// route() 里等探测回来——两边都收紧的话，重启头几秒会先在选号处 503。
 		return n.Enabled && m.health[n.ID].status != "unhealthy"
 	}
 	return false

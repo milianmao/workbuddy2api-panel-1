@@ -650,6 +650,8 @@ function renderAccounts(list) {
     return;
   }
 
+  // 积分进度条的分母兜底：有总额度用账号自身 剩余/总额，旧数据无总额时退回池内最高=100%。
+  const maxCred = Math.max(1, ...rows.map(s => s.credits || 0));
   // 「探活」是冻结态专属动作，占独立槽位；整表没有冻结账号时连那一列都不占，
   // 否则中间会空出一条无意义的缝。判定式与行内 cool 同源（只看是否 > 0）。
   const nowF = Date.now();
@@ -718,7 +720,15 @@ function renderAccounts(list) {
     // enterpriseUnlimitedTotal）。此时剩余额度不参与展示，直接标「不限」。
     const unlimited = s.credits_total === -1;
     const cred = unlimited ? '不限'
-      : (s.credits == null ? '—' : Number(s.credits).toLocaleString('zh-CN'));
+      : (s.credits == null ? '—'
+        : (s.credits_total > 0
+          ? Number(s.credits).toLocaleString('zh-CN') + '<span class="of">/' + Number(s.credits_total).toLocaleString('zh-CN') + '</span>'
+          : Number(s.credits).toLocaleString('zh-CN')));
+    // 进度条：企业版不限量满格；有总额按 剩余/总额；旧数据退回 池内最高=100%。
+    const pct = unlimited ? 100
+      : (s.credits_total > 0
+        ? Math.min(100, Math.round((s.credits || 0) / s.credits_total * 100))
+        : Math.round((s.credits || 0) / maxCred * 100));
     // 成本台账 tooltip（model_costs）：每模型实测单价（≤0 = 实测免费），运维据此
     // 看「为什么总选它」——免费号垄断 / 单价排序一眼可见。
     let credTip;
