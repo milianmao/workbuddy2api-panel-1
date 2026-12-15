@@ -1585,8 +1585,9 @@ func (c *Config) normalize() error {
 	if err = c.normalizeThinking(); err != nil {
 		return err
 	}
-	if c.Pool.DailyCreditLimit < 0 || math.IsNaN(c.Pool.DailyCreditLimit) || math.IsInf(c.Pool.DailyCreditLimit, 0) {
-		return fmt.Errorf("pool.daily_credit_limit 必须是非负有限积分；0 = 不限额")
+	// pool.daily_credit_limit 的负值走上游的口径：钳 0（老配置误写不炸启动），不在这里报错。
+	if math.IsNaN(c.Pool.DailyCreditLimit) || math.IsInf(c.Pool.DailyCreditLimit, 0) {
+		c.Pool.DailyCreditLimit = 0
 	}
 	for uid, limit := range c.Pool.AccountDailyCreditLimits {
 		if strings.TrimSpace(uid) == "" || (limit != nil && (*limit < 0 || math.IsNaN(*limit) || math.IsInf(*limit, 0))) {

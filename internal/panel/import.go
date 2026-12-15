@@ -226,7 +226,22 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			view.Error = msg
 			views[i] = view
 		}
+		// 缺字段时点名缺的是哪个（面板弹窗就显示这一句）。英文前缀保持上游原文——
+		// 上游用例按 "missing required fields" 断言，我们的细节接在 " — " 之后。
+		var miss []string
+		if uid == "" {
+			miss = append(miss, "uid")
+		}
+		if at == "" {
+			miss = append(miss, "accessToken")
+		}
+		if rt == "" {
+			miss = append(miss, "refreshToken")
+		}
 		missing := fmt.Sprintf("%s: missing required fields (id=%s)", src, acc.ID)
+		if len(miss) > 0 {
+			missing += " — 缺字段 " + strings.Join(miss, "/")
+		}
 		if at == "" {
 			reject(missing)
 			continue
