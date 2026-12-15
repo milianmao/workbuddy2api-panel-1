@@ -97,10 +97,6 @@ type Pool struct {
 	// 加权时余额掉几分与烧掉百万 token 在权重上几乎无差别，热点号会一路烧到 6004
 	// 限额而同期其他号闲置。软降权，不排除（保底/优先级/占比仍是硬语义，不受它影响）。
 	balanceWindow time.Duration
-	// dailyCreditLimit 每账号每日积分预算（SetDailyCreditLimit 注入；0 = 关闭）。
-	// 按账号累计当日 usage.credit（跨模型），到线即把该号排除出选号——上游额度是
-	// 按账号算的，整池闸拦不住「一个号被烧穿、其他号还闲着」。
-	dailyCreditLimit float64
 	// maxInFlight 单账号最大在途请求数；0 = 不限（租约关闭）。
 	maxInFlight int
 	// maxInFlightGlobal global 域单账号在途上限分档（WAF 403 修复 P1-1：global 域
@@ -143,6 +139,9 @@ type Pool struct {
 	// 7/3 同义，不必凑满 100）。缺省 nil = 全部未配置（行为与旧版一致）。
 	accountShare map[string]float64
 	// 每日额度来自配置；实测消费存于 entry，热更新额度不重置账本。
+	// dailyCreditLimit 每账号每日积分预算（SetDailyCreditLimit / SetDailyCreditLimits 注入；0 = 关闭）:
+	// 按账号累计当日 usage.credit（跨模型），到线即把该号排除出选号；accountDailyCreditLimits 是
+	// 本仓的账号级覆盖（uid → 限额，空/NULL = 继承全局）。
 	dailyCreditLimit         float64
 	accountDailyCreditLimits map[string]float64
 	// randInt64N 仅供测试注入确定性随机源；nil 时用 math/rand/v2 全局源。
