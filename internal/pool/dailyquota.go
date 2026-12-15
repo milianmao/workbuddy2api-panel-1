@@ -144,7 +144,7 @@ func (p *Pool) DailyQuotaErrorForRealm(realm, model string) *DailyQuotaError {
 	now := time.Now()
 	for _, e := range p.byUID {
 		if (realm != "" && e.a.Realm() != realm) || !e.healthyForModel(now, model) ||
-			p.floorBlockedForRealmModel(e, model, realm, now) || p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+			p.floorBlockedForRealmModel(e, model, realm, now) || p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
 		}
 		q := p.dailyQuotaOf(e, now)

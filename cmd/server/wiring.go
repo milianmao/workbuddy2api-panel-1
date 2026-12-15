@@ -117,7 +117,8 @@ func migrateLegacyBindings(p *pool.Pool, m *proxypool.Manager, br *nodebridge.Br
 func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorder, live *livecfg.Holder, stateFile string) *ratelimit.Tracker {
 	path := stateSibling(stateFile, "model_limits.json")
 	return ratelimit.NewTracker(ratelimit.TrackerConfig{
-		Path: path,
+		Path:      path,
+		EventPath: stateSibling(stateFile, "limit_events.json"),
 		Deps: ratelimit.Deps{
 			// 窗口内 (域, 账号, 模型) 的消耗：配额是按账号发的，必须保留账号这一维。
 			Usage: func(d time.Duration) []ratelimit.UsageRow {
@@ -134,7 +135,7 @@ func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorde
 					out = append(out, ratelimit.UsageRow{
 						Realm: r.Realm, UID: r.UID, Model: r.Model,
 						Tokens: r.Tokens, Requests: r.Requests, Errors: r.Errors, Credits: r.Credits,
-						FirstAt: r.FirstAt,
+						CreditSamples: r.CreditSamples, FirstAt: r.FirstAt,
 					})
 				}
 				return out
@@ -155,7 +156,7 @@ func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorde
 					out = append(out, ratelimit.UsageRow{
 						Realm: r.Realm, UID: r.UID, Model: r.Model,
 						Tokens: r.Tokens, Requests: r.Requests, Errors: r.Errors, Credits: r.Credits,
-						FirstAt: r.FirstAt,
+						CreditSamples: r.CreditSamples, FirstAt: r.FirstAt,
 					})
 				}
 				return out
