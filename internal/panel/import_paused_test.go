@@ -84,7 +84,7 @@ const src = fs.readFileSync(process.argv[2], 'utf8');
 const html = fs.readFileSync(process.argv[3], 'utf8');
 
 // 1) 控件齐全：排序下拉 + 批量暂停/恢复 + 表头全选。
-for (const id of ['accSort', 'btnPauseSel', 'btnResumeSel', 'accPickAll']) {
+for (const id of ['accSort', 'accSelBar', 'accSelAll', 'btnBindProxy']) {
   assert.ok(html.includes('id="' + id + '"'), 'index.html 缺少 #' + id);
 }
 
@@ -110,6 +110,7 @@ const ctx = {
   // 上游 e6dd088 的账号分组：这三个是 renderAccounts 里新增的模块级状态/函数，
   // 同样在切片之外。不注入，一进筛选或重绘下拉就是 ReferenceError。
   accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  document: { activeElement: null }, accSel: new Set(), syncAccSelBar: () => {}, accStateOf: s => (s.auth_state || ''),
 };
 vm.createContext(ctx);
 // 「今日已用」列用 fmtCredit 格式化（renderAccounts 切片外）：把真实实现一并求值，
@@ -132,7 +133,7 @@ const thCount = (html.slice(headStart, headEnd).match(/<th[\s>]/g) || []).length
 ctx.renderAccounts([{ uid: 'b', credits: 5, credits_total: 10 }, { uid: 'a', credits: 9, credits_total: 10 }]);
 const tdCount = (tb.innerHTML.match(/<td/g) || []).length / 2;
 assert.strictEqual(tdCount, thCount, '账号表列数不一致：thead ' + thCount + ' vs 数据行 ' + tdCount);
-assert.ok(tb.innerHTML.includes('class="pk" data-u="a"'), '数据行应带多选复选框: ' + tb.innerHTML.slice(0, 200));
+assert.ok(tb.innerHTML.includes('data-acc-sel="a"'), '数据行应带多选复选框: ' + tb.innerHTML.slice(0, 200));
 
 // 3) 空态 colspan 与表头一致（否则"账号池是空的"会缩在半边）。
 ctx.renderAccounts([]);
@@ -142,7 +143,7 @@ assert.ok(col && Number(col[1]) === thCount, '空态 colspan 应等于表头列�
 // 4) 勾选态跨重绘保持（否则排在后面的号一点排序/刷新就掉选）。
 ctx.pick('a');
 ctx.renderAccounts([{ uid: 'a', credits: 1 }, { uid: 'b', credits: 2 }]);
-assert.ok(/class="pk" data-u="a" checked/.test(tb.innerHTML), '已勾选的号重绘后应保持勾选');
+assert.ok(/data-acc-sel="a" checked/.test(tb.innerHTML), '已勾选的号重绘后应保持勾选');
 
 // 5) 状态排序：可用 → 保留积分 → 冷却 → 疑似失效 → 暂停 → 禁用；同档按积分降序。
 ctx.setSort('state');
@@ -154,7 +155,7 @@ ctx.renderAccounts([
   { uid: 'reserved', reserve_blocked: true, credits: 40 },
   { uid: 'dead', session_dead_fails: 1, credits: 35 },
 ]);
-const order = [...tb.innerHTML.matchAll(/class="pk" data-u="([A-Za-z0-9_-]+)"/g)].map(m => m[1]);
+const order = [...tb.innerHTML.matchAll(/data-acc-sel="([A-Za-z0-9_-]+)"/g)].map(m => m[1]);
 assert.deepStrictEqual(order, ['okc', 'reserved', 'cooling', 'dead', 'paused', 'disabled'],
   '状态排序应为 可用→保留积分→冷却→疑似失效→暂停→禁用，得到 ' + order.join(','));
 
