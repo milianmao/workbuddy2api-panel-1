@@ -324,6 +324,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/proxies", p.proxiesList)
 	p.mux.HandleFunc("POST /panel/api/proxies", p.proxiesImport)
 	p.mux.HandleFunc("POST /panel/api/proxies/test_sel", p.proxiesTestSel)
+	p.mux.HandleFunc("POST /panel/api/proxies/smart_bind", p.proxySmartBind)
 	p.mux.HandleFunc("DELETE /panel/api/proxies/{id}", p.proxyDelete)
 	p.mux.HandleFunc("POST /panel/api/proxies/{id}/toggle", p.proxyToggle)
 	p.mux.HandleFunc("POST /panel/api/proxies/{id}/test", p.proxyTest)

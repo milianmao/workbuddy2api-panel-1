@@ -109,6 +109,7 @@ ctx.fetch = (url, opts) => {
   else if (u.endsWith('/test')) data = { ok: true, latency_ms: 88 };
   else if (u.endsWith('/toggle')) data = { ok: true, enabled: false };
   else if (u.includes('/bind_proxy')) data = { ok: true, proxy_tag: 'HK-01' };
+  else if (u.endsWith('/smart_bind')) data = { ok: true, moved_count: 2, skipped_count: 0, moved: [], skipped: [] };
   return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
 };
 

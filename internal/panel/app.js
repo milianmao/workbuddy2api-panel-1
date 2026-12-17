@@ -7318,6 +7318,20 @@ async function batchProxyToggle(enabled) {
 $('btnProxyEnableSel').onclick = () => proxyBusyRun(() => batchProxyToggle(true));
 $('btnProxyDisableSel').onclick = () => proxyBusyRun(() => batchProxyToggle(false));
 
+/* 智能绑定健康节点：把「代理已失效」的存活号一次改绑到健康节点。
+   容量 / 出口 IP / 延迟约束全在后端算（POST /proxies/smart_bind），前端只发一次请求并汇总结果。 */
+$('btnProxySmartBind').onclick = () => proxyBusyRun(async () => {
+  if (!confirm('把「代理已失效」的存活账号一次改绑到健康节点？\n规则：只选健康节点、每节点 ≤2、每出口 IP ≤2、出口 IP 优先摊开、低延迟优先。')) return;
+  try {
+    const r = await api('proxies/smart_bind', { method: 'POST' });
+    const moved = Number(r.moved_count || 0), skipped = Number(r.skipped_count || 0);
+    if (moved) toast('智能绑定完成：已换绑 ' + moved + ' 个' + (skipped ? '，' + skipped + ' 个未换绑' : ''), skipped ? '' : 'ok');
+    else toast(r.reason || ('没有需要换绑的账号' + (skipped ? '，' + skipped + ' 个未换绑' : '')), skipped ? 'err' : '');
+  } catch (e) { toast(e.message, 'err'); }
+  loadProxies(true);
+  if (typeof loadOverview === 'function') loadOverview(true);
+});
+
 $('btnProxyDelSel').onclick = () => proxyBusyRun(async () => {
   if (!proxySel.size) { toast('先在表头勾选节点（或点全选）', ''); return; }
   const n = proxySel.size;

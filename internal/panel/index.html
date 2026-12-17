@@ -1630,6 +1630,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <h3>节点 <span class="hint">勾选后可批量测试 / 启停 / 删除；账号在账号池页绑定这里的节点</span></h3>
           <span class="grow"></span>
           <span class="note" id="proxySelNote"></span>
+          <button class="xs" id="btnProxySmartBind" title="把「代理已失效」（节点被删 / 停用 / 不通 / 探活失败）的存活账号，一次智能改绑到健康节点：只选健康节点、每节点 ≤2、每出口 IP ≤2、出口 IP 优先摊开、低延迟优先">智能绑定健康节点</button>
           <button class="xs" id="btnProxyTestSel" title="对勾选的节点发起一次批量测速，汇总成功 / 失败">批量测试</button>
           <button class="xs" id="btnProxyEnableSel" title="启用勾选的节点">批量启用</button>
           <button class="xs" id="btnProxyDisableSel" title="停用勾选的节点">批量停用</button>
