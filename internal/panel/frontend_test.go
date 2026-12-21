@@ -83,18 +83,36 @@ const inert = new Proxy(function () {}, {
   construct() { return inert; },
   has() { return true; },
 });
-const sandbox = new Proxy({
+// 注意：不要给 sandbox 套 'has() { return true; }' 的 Proxy——那会让 V8 把所有未声明的
+// 自由变量当成全局 undefined 吞掉，导致顶层 ReferenceError（例如漏声明 tokenUnitStyle）
+// 在单测里漏网、直到真浏览器打开才整页白屏。
+const sandbox = {
   location: { hash: process.env.SMOKE_HASH || '#taskscenter' },
   history: { replaceState() {} },
-  localStorage: { getItem: () => null, setItem() {} },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   navigator: { clipboard: { writeText: () => Promise.resolve() } },
   document: { querySelectorAll: () => [], querySelector: () => inert, getElementById: () => inert, addEventListener() {}, documentElement: inert, head: inert, body: inert, createElement: () => inert, cookie: '' },
   fetch: () => new Promise(() => {}),
   addEventListener() {}, removeEventListener() {},
   matchMedia: () => ({ matches: false, addEventListener() {} }),
+  requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+  ResizeObserver: function () { return inert; },
+  MutationObserver: function () { return inert; },
+  IntersectionObserver: function () { return inert; },
+  AbortController: function () { return inert; },
+  FormData: function () { return inert; },
+  Blob: function () { return inert; },
+  FileReader: function () { return inert; },
+  HTMLElement: function () {},
+  Event: function () {},
+  CustomEvent: function () {},
+  alert() {}, confirm: () => false, prompt: () => null, open() {},
+  getComputedStyle: () => inert,
+  performance: { now: () => 0 },
+  crypto: { randomUUID: () => '0' },
   setInterval, clearInterval, setTimeout, clearTimeout,
   console, JSON, Math, Date, Number, String, Boolean, Object, Array, Promise, Map, Set, WeakMap, RegExp, Error, TypeError, isNaN, parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URL, Symbol, Proxy, Reflect,
-}, { get(t, k) { return t[k]; }, has() { return true; } });
+};
 sandbox.window = sandbox; sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 try {
@@ -245,6 +263,7 @@ const ctx = {
   renderQueue: (groups, progress, title, desc) => calls.push({ groups, title, desc }),
   $: () => ({ textContent: '', hidden: false, style: {}, querySelector: () => ({ textContent: '' }), addEventListener() {} }),
   esc: s => String(s == null ? '' : s),
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   ago: () => '刚刚',
   qrowHTML: () => '',
 };
@@ -1080,41 +1099,52 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-// 精确剩余天数聚合、账号内按总余额钳制、无到期批次不进入图表。
-func TestAppJSExpirySummary(t *testing.T) {
+// 到期矩阵分桶：精确剩余天数聚合、账号内按总余额钳制、无到期批次不进入图表，
+// 已到期记 0 天；隐藏账号会同时从行合计与账号里剔除。
+func TestAppJSPkExpiryBuckets(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; expiry summary test skipped")
+		t.Skip("node not installed; expiry buckets test skipped")
 	}
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf('const PK_ACCOUNT_COLORS');
-const end = src.indexOf('function renderExpiryDistribution');
-if (start < 0 || end < 0) throw new Error('expiry summary functions not found');
-const ctx = { Date, Math, Number, String, Map, Array, Object, isFinite };
+const end = src.indexOf('function pkBucketLabel');
+if (start < 0 || end < 0) throw new Error('expiry bucket functions not found');
+const ctx = { Date, Math, Number, String, Map, Array, Object, Set, isFinite, prefGet: () => '' };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + src.slice(start, end) + '\nthis.summarizeCreditDays = summarizeCreditDays; this.pkAccountColorMap = pkAccountColorMap;', ctx);
-const day = 86400000, now = 100000;
-const out = ctx.summarizeCreditDays([
+vm.runInContext("'use strict';\n" + src.slice(start, end) +
+  '\nthis.pkExpiryBuckets = pkExpiryBuckets; this.pkAccountColorMap = pkAccountColorMap;', ctx);
+const day = 86400000, now = 1000000000000;
+const list = [
   { uid: 'a', remain: 100, packages: [
     { name: 'soon-a', remain: 30, expires_at: now + day },
     { name: 'later', remain: 70, expires_at: now + 7 * day },
   ] },
   { uid: 'b', remain: 55, packages: [
+    { name: 'expired-b', remain: 10, expires_at: now - day },
     { name: 'soon-b', remain: 20, expires_at: now + day },
     { name: 'unknown', remain: 5, end_time: '' },
   ] },
   { uid: 'err', error: 'offline' },
-], now);
+];
+const out = ctx.pkExpiryBuckets(list, now, null);
+const hid = ctx.pkExpiryBuckets(list, now, new Set(['b']));
 process.stdout.write(JSON.stringify({
-  rows: out.rows.map(row => ({ days: row.days, credits: row.credits })),
-  accountCount: out.accountCount,
+  rows: out.rows.map(r => ({ days: r.days, credits: r.credits })),
+  total: out.total,
   unavailable: out.unavailable,
+  accounts: out.accounts.map(a => ({ uid: a.uid, total: a.total, cum: a.cumByRow })),
+  hidden: {
+    rows: hid.rows.map(r => ({ days: r.days, credits: r.credits })),
+    total: hid.total,
+    n: hid.accounts.length,
+  },
   colorA: ctx.pkAccountColorMap([{ uid: 'b' }, { uid: 'a' }]).get('a'),
   colorB: ctx.pkAccountColorMap([{ uid: 'a' }, { uid: 'b' }]).get('b'),
 }));`
-	f, err := os.CreateTemp(t.TempDir(), "expiry-*.cjs")
+	f, err := os.CreateTemp(t.TempDir(), "expiry-buckets-*.cjs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1124,60 +1154,80 @@ process.stdout.write(JSON.stringify({
 	f.Close()
 	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
 	if err != nil {
-		t.Fatalf("expiry summary node test failed: %v\n%s", err, out)
+		t.Fatalf("expiry buckets node test failed: %v\n%s", err, out)
 	}
-	const want = `{"rows":[{"days":1,"credits":50},{"days":7,"credits":70}],"accountCount":3,"unavailable":1,"colorA":"#4f8cff","colorB":"#25b08b"}`
+	const want = `{"rows":[{"days":0,"credits":10},{"days":1,"credits":50},{"days":7,"credits":70}],"total":130,"unavailable":1,"accounts":[{"uid":"a","total":100,"cum":[0,30,100]},{"uid":"b","total":30,"cum":[10,30,30]}],"hidden":{"rows":[{"days":1,"credits":30},{"days":7,"credits":70}],"total":100,"n":1},"colorA":"#4f8cff","colorB":"#25b08b"}`
 	if strings.TrimSpace(string(out)) != want {
-		t.Fatalf("expiry summary=%s want %s", out, want)
+		t.Fatalf("expiry buckets=%s want %s", strings.TrimSpace(string(out)), want)
 	}
 }
 
-// 到期分布每行是 <details>：summary 里仍是色条 + 该日合计，展开后逐段给出
-// 账号 / 来源 / 金额 / 到期时间（issue #294：段宽接近时肉眼分不出 27 和 30）。
-func TestAppJSExpiryRowsExpandToAmounts(t *testing.T) {
+// 到期矩阵渲染：账号 × 剩余天数矩阵、0 列标「已到期」、合计/累计行、批次提示、
+// 图例筛除可恢复、域筛选只统计命中账号。旧色条 <details> 实现已整体替换。
+func TestAppJSRenderExpiryMatrix(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; expiry rows test skipped")
+		t.Skip("node not installed; expiry matrix test skipped")
 	}
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf('const PK_ACCOUNT_COLORS');
-const end = src.indexOf('function pkDetailCompare');
-if (start < 0 || end < 0) throw new Error('expiry render functions not found');
-const host = { innerHTML: '' };
+const end = src.indexOf('/* 到期提醒快照');
+if (start < 0 || end < 0) throw new Error('expiry matrix functions not found');
+const hosts = { pkExpiry: { innerHTML: '', querySelectorAll: () => [] }, pkExpiryRealm: { innerHTML: '' } };
+const store = {};
 const ctx = {
-  Date, Math, Number, String, Map, Array, Object, isFinite,
-  $: () => host,
+  Date, Math, Number, String, Map, Array, Object, Set, JSON, isFinite,
+  $: id => hosts[id] || null,
   esc: s => String(s),
   fmtTok: n => String(n),
   remarkName: (uid, html) => html,
   remarkText: (uid, name) => name,
+  realmOf: s => ((s && s.realm) === 'cn' || (s && s.realm) === 'global') ? s.realm : 'other',
+  prefGet: k => store[k] || '',
+  prefSet: (k, v) => { if (v) store[k] = v; else delete store[k]; },
 };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start, end) +
-  '\nthis.renderExpiryDistribution = renderExpiryDistribution;', ctx);
-const day = 86400000, now = 100000;
-ctx.renderExpiryDistribution([
-  { uid: 'a', nickname: 'acct-a', remain: 100, packages: [
+  '\nthis.renderExpiryMatrix = renderExpiryMatrix; this.pkHiddenUids = pkHiddenUids;', ctx);
+const day = 86400000, now = 1000000000000;
+const accts = [
+  { uid: 'a', nickname: 'acct-a', realm: 'cn', remain: 100, packages: [
     { name: 'soon-a', remain: 30, expires_at: now + day },
     { name: 'later', remain: 70, expires_at: now + 7 * day },
   ] },
-  { uid: 'b', nickname: 'acct-b', remain: 55, packages: [
+  { uid: 'b', nickname: 'acct-b', realm: 'global', remain: 55, packages: [
+    { name: 'expired-b', remain: 10, expires_at: now - day },
     { name: 'soon-b', remain: 20, expires_at: now + day },
   ] },
-], now);
-const html = host.innerHTML;
+];
+ctx.renderExpiryMatrix(accts, now);
+const all = hosts.pkExpiry.innerHTML;
+ctx.pkHiddenUids.add('b');
+ctx.renderExpiryMatrix(accts, now);
+const filtered = hosts.pkExpiry.innerHTML;
+ctx.pkHiddenUids.clear();
+store.pkExpiryRealm = 'cn';
+ctx.renderExpiryMatrix(accts, now);
+const cn = hosts.pkExpiry.innerHTML;
 process.stdout.write(JSON.stringify({
-  rows: (html.match(/<details class="pk-expiry-row">/g) || []).length,
-  summaries: (html.match(/<\/summary>/g) || []).length,
-  details: (html.match(/class="pk-expiry-detail"/g) || []).length,
-  lines: (html.match(/<div><i style="background:[^"]+"><\/i><b>/g) || []).length,
-  amounts: ['<b>30</b>', '<b>20</b>', '<b>70</b>'].filter(s => html.includes(s)).length,
-  names: ['acct-a', 'acct-b'].filter(s => html.includes(s)).length,
-  totalStillThere: html.includes('<b>50</b>') && html.includes('<b>70</b>'),
+  table: (all.match(/<table class="pk-mx">/g) || []).length,
+  headers: ['<th>已到期</th>', '<th>1</th>', '<th>7</th>'].filter(s => all.includes(s)).length,
+  rows: (all.match(/<tr data-uid="/g) || []).length,
+  footRows: (all.match(/class="mx-cum"/g) || []).length,
+  totals: ['>130<', '>100<', '>30<', '>60<'].filter(s => all.includes(s)).length,
+  tip: all.includes('data-tip-list=') && all.includes('expired-b') && all.includes('soon-b'),
+  legend: (all.match(/data-lg-uid="/g) || []).length,
+  pills: ['7 天内到期', '30 天内到期', '合计积分'].filter(s => all.includes(s)).length,
+  realmBtns: hosts.pkExpiryRealm.innerHTML.includes('data-realm="all"') &&
+    hosts.pkExpiryRealm.innerHTML.includes('国内 1') &&
+    hosts.pkExpiryRealm.innerHTML.includes('国外 1'),
+  hiddenTotal: filtered.includes('>100<') && !filtered.includes('<tr data-uid="b">') &&
+    filtered.includes('显示全部（已筛 1）') && filtered.includes('data-lg-uid="b"'),
+  cnOnly: cn.includes('<tr data-uid="a">') && !cn.includes('<tr data-uid="b">') && cn.includes('>100<'),
 }));`
-	f, err := os.CreateTemp(t.TempDir(), "expiry-rows-*.cjs")
+	f, err := os.CreateTemp(t.TempDir(), "expiry-matrix-*.cjs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1187,11 +1237,11 @@ process.stdout.write(JSON.stringify({
 	f.Close()
 	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
 	if err != nil {
-		t.Fatalf("expiry rows node test failed: %v\n%s", err, out)
+		t.Fatalf("expiry matrix node test failed: %v\n%s", err, out)
 	}
-	const want = `{"rows":2,"summaries":2,"details":2,"lines":3,"amounts":3,"names":2,"totalStillThere":true}`
+	const want = `{"table":1,"headers":3,"rows":2,"footRows":1,"totals":4,"tip":true,"legend":2,"pills":3,"realmBtns":true,"hiddenTotal":true,"cnOnly":true}`
 	if strings.TrimSpace(string(out)) != want {
-		t.Fatalf("expiry rows=%s want %s", out, want)
+		t.Fatalf("expiry matrix=%s want %s", strings.TrimSpace(string(out)), want)
 	}
 }
 
@@ -1419,6 +1469,8 @@ const stubs = {
   formatTokenCount: () => '0', formatLatency: () => '-', formatRate: () => '-',
   accountProxyHTML: () => '',
   $: el,
+  wCell: () => '<td></td>',
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   setHTML: (node, html) => { node.innerHTML = html; },
 };
 vm.createContext(stubs);
@@ -1734,6 +1786,9 @@ func TestUsageChartSingleLegend(t *testing.T) {
 //
 // 同时钉住反面：其余文本字段空串仍然不下发。这条同样重要——若哪天为了修上面那个
 // 问题改成"所有空串都发"，表单里任何一个没填的框都会变成"请清空"，静默抹掉配置。
+//
+// update_proxy / update_mirror 在覆盖型名单里（issue #399：清空更新代理/镜像前缀
+// 保存后旧值仍在，因为空串被丢弃没下发；后端把空串当"直连/不设代理"）。
 func TestAppJSCollectConfigClearable(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -1752,6 +1807,8 @@ const cfgForm = { elements: {
   user_agent: mk(''),
   prompt_file: mk(''),
   checkin_hours: mk(''),
+  update_proxy: mk(''),
+  update_mirror: mk(''),
 }};
 const ctx = {
   Date, Number, String, Math, Map, Array, Object, isNaN, URLSearchParams, Set,
@@ -1767,6 +1824,8 @@ process.stdout.write(JSON.stringify([
   has(out.prompt, 'file'), (out.prompt || {}).file,
   has(out, 'listen'),
   has(out.schedule, 'checkin_hours'),
+  has(out.update, 'proxy'), (out.update || {}).proxy,
+  has(out.update, 'mirror'), (out.update || {}).mirror,
   out.api_key
 ]));`
 	f, err := os.CreateTemp(t.TempDir(), "cfgc-*.cjs")
@@ -1781,8 +1840,8 @@ process.stdout.write(JSON.stringify([
 	if err != nil {
 		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
 	}
-	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, api_key]
-	const want = `[true,"",true,"",false,false,"secret"]`
+	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, update.proxy 已发, "", update.mirror 已发, "", api_key]
+	const want = `[true,"",true,"",false,false,true,"",true,"","secret"]`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("collectConfig=%s want %s", strings.TrimSpace(string(out)), want)
 	}
@@ -2027,6 +2086,9 @@ const ctx = {
   esc: (s) => String(s),
   // 下拉框记忆（issue #160）的 localStorage 包装在抽取范围之外，本测试不关心。
   prefGet: () => '', prefSet: () => {},
+  // 上游 #416 积分到期矩阵的顶部注册（pkBindRealm/pkBindExpiry 定义在 lastPackages 之前，
+  // 抽取范围是 lastPackages→文件尾，定义不在切片里，顶层调用要靠桩）。
+  pkBindRealm: () => {}, pkBindExpiry: () => {},
 };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start) + '\nthis.loadPackages = loadPackages;', ctx);
@@ -3600,6 +3662,106 @@ process.stdout.write(JSON.stringify(out));`
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("theme 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// 回归验证：补回 btnTokenUnit 后，app.js 顶层加载不得因缺少 tokenUnitStyle 抛 ReferenceError，
+// 且切换到中文单位制时 zhTokenUnits 必须已声明并正常格式化（账号表 formatTokenCount 与用量页 fmtTok 一致）。
+func TestAppJSTokenUnitToggle(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; token unit toggle test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+function run(initUnit) {
+  const store = initUnit ? { 'wb2api.tokenUnit': initUnit } : {};
+  const listeners = {};
+  const btn = {
+    textContent: '',
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+  };
+  const inert = new Proxy(function () {}, {
+    get(t, k) { if (k === Symbol.toPrimitive) return () => ''; return inert; },
+    set() { return true; },
+    apply() { return inert; },
+    construct() { return inert; },
+    has() { return true; },
+  });
+  const ctx = {
+    location: { hash: '#accounts' },
+    history: { replaceState() {} },
+    localStorage: {
+      getItem: k => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: k => { delete store[k]; },
+    },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    document: {
+      querySelectorAll: () => [],
+      querySelector: () => inert,
+      getElementById: id => (id === 'btnTokenUnit' ? btn : inert),
+      addEventListener() {},
+      documentElement: inert, head: inert, body: inert,
+      createElement: () => inert, cookie: '',
+    },
+    fetch: () => new Promise(() => {}),
+    addEventListener() {}, removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
+    console, JSON, Math, Date, Number, String, Boolean, Object, Array, Promise, Map, Set, WeakMap, RegExp, Error, TypeError, isNaN, parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URL, Symbol, Proxy, Reflect,
+  };
+  ctx.window = ctx; ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src + "\nthis.__api = { formatTokenCount, fmtTok, toggleTokenUnit, getStyle: () => tokenUnitStyle };", ctx, { filename: 'app.js' });
+  return { btn, listeners, store, api: ctx.__api };
+}
+
+const a = run(null);
+const out = {
+  initLabel: a.btn.textContent,
+  enFmt: a.api.formatTokenCount(187100000),
+  enUsage: a.api.fmtTok(187100000),
+};
+a.listeners.click();
+out.zhLabel = a.btn.textContent;
+out.zhStore = a.store['wb2api.tokenUnit'];
+out.zhFmt = a.api.formatTokenCount(187100000);
+out.zhUsage = a.api.fmtTok(187100000);
+out.zhSmall = a.api.formatTokenCount(5000);
+const b = run('zh');
+out.restoredLabel = b.btn.textContent;
+out.restoredFmt = b.api.formatTokenCount(125000);
+process.stdout.write(JSON.stringify(out));`
+	f, err := os.CreateTemp(t.TempDir(), "token-unit-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("token unit toggle test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"initLabel":"单位：英文"`,
+		`"enFmt":"187.1m"`,
+		`"enUsage":"187.10M"`,
+		`"zhLabel":"单位：中文"`,
+		`"zhStore":"zh"`,
+		`"zhFmt":"1.9亿"`,
+		`"zhUsage":"1.87亿"`,
+		`"zhSmall":"5000"`,
+		`"restoredLabel":"单位：中文"`,
+		`"restoredFmt":"12.5万"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("token unit 输出缺少 %q: %s", want, got)
 		}
 	}
 }

@@ -140,6 +140,8 @@ const ctx = {
     if (/manual|手动/.test(r)) return { label: '手动禁用', tone: 'warn', action: '随时可恢复' };
     return { label: '已禁用', tone: 'warn', action: '' };
   },
+  wCell: () => '<td></td>',   // 权重单元格（本测试不关心）
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   disabledAge: () => '3 天前',
   // 切片里还带着 renderModelLocks，它调切片外的 fmtLocalDateTime（app.js ~:686）。
   // 现在没人在这里渲染模型锁，但缺这个注入，将来的改动会以 ReferenceError 崩掉。

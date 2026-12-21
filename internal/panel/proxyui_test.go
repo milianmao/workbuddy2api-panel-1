@@ -81,6 +81,10 @@ const ctx = {
     querySelectorAll: () => [], addEventListener() {}, getElementById: id => el(id) },
   confirm: msg => { calls.push({ confirm: msg }); return confirmAnswer; },
   remarkOf: () => '',
+  // 切片是「let proxyData → 文件尾」，上游 #409 的模型规则到期偏好（mrExpDays）
+  // 与 #416 的 pkBind* 顶层调用在切片内执行，但定义在切片之外：按别的单测同款注入桩。
+  prefGet: () => '', prefSet: () => {},
+  pkBindRealm: () => {}, pkBindExpiry: () => {},
   // u1/u2 绑 p1，u3 绑 p2 —— 覆盖「单号预选 / 多号一致 / 多号不一致」三种场景。
   overviewData: { accounts: [
     { uid: 'u1', nickname: '测试号', proxy_id: 'p1', proxy_tag: 'HK-01', proxy_ok: true },
