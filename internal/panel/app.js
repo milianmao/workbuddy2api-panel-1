@@ -693,20 +693,23 @@ function syncAccSelBar() {
    刷新/重开保持该选择——运营常用「正常」视图，不必每次重选。空值 = 删键 = 全部。 */
 const ACC_STATES = [
   ['reauth', '待重登'], ['restricted', '上游封禁'], ['renew_dead', '续期失效'],
-  ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['paused', '已暂停选号'],
-  ['ok', '正常'],
+  ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['hold', '新号待确认'],
+  ['paused', '已暂停选号'], ['ok', '正常'],
 ];
 let accStateFilter = prefGet('accState');
 
 /* accStateOf 状态下拉的归类（只在前端多一层，不改服务端 auth_state）：
    - 服务端 auth_state 非 ok 就原样用（待重登 / 上游封禁 / 其它禁用 / 续期失效 / 疑似登录失效）
      —— #338 就是按这些原因筛的，合并成「其它禁用」会让待重登/封禁号筛不出来；
+   - ok 且仍带 hold（新号待确认）→ 「新号待确认」伪状态（hold 与 paused 同看：
+     hold 号 paused 也是 true，所以必须先判 hold，否则会被吞进「已暂停选号」）；
    - ok 且暂停选号 → 「已暂停」伪状态（暂停只是临时让位，与禁用不是一回事）；
    - 其余 → 服务端 auth_state（正常）。
    这样「正常」= 真正在选号池里的号，暂停号不再混在里面数。 */
 function accStateOf(s) {
   const st = s.auth_state || '';
   if (st && st !== 'ok') return st;
+  if (s.hold) return 'hold';
   if (s.paused) return 'paused';
   return st;
 }
