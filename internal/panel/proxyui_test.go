@@ -97,7 +97,10 @@ const ctx = {
 };
 // 与后端一致：subs.last_sync_at / proxies.checked_at 是 **unix 秒**（int64），不是 ISO。
 ctx.fetch = (url, opts) => {
-  const u = String(url);
+  // 面板 API 已改相对路径（上游 panel.path 支持，app.js 里 fetch('api/…')）：浏览器按
+  // 当前页面路径解析成 /panel/api/…；沙箱无页面路径，这里补成绝对形态，断言口径不变。
+  const raw = String(url);
+  const u = raw.startsWith('api/') ? '/panel/' + raw : raw;
   const method = (opts && opts.method) || 'GET';
   calls.push({ url: u, method: method, body: (opts && opts.body) || '' });
   if (failPath && u.includes(failPath)) {
