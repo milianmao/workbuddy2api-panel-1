@@ -26,7 +26,11 @@ func officialConnectionValue(path string) string {
 	switch path {
 	case "/v3/config":
 		return "close"
-	case "/v2/chat/completions", "/v2/chat/busy", "/v2/report":
+	// refresh 的 keep-alive 有真机原文：testdata/official_gl_refresh_head.txt 末两行是
+	// `Host` + `Connection: keep-alive`（GL 5.9.4）。这条路径漏发这个头，是因为它
+	// 2026-10-30 那批抓包里没有样本——现在有夹具了，就不该再留在「没抓到过」里。
+	case "/v2/plugin/auth/token/refresh",
+		"/v2/chat/completions", "/v2/chat/busy", "/v2/report":
 		return "keep-alive"
 	}
 	return ""

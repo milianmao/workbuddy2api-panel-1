@@ -4,7 +4,7 @@
 // 键集**固化成黄金值，再用生产代码真实构造请求逐条比对。任何一头多发/漏发都会红。
 //
 // 抓包环境：国内版 WorkBuddy 5.9.3（CLI 2.165.0），CN 账号，www.workbuddy.cn。
-// 头集与形态全部来自那次抓包；UA/版本段的取值随后续分发包上调（现 5.13.1 / 2.185.0），
+// 头集与形态全部来自那次抓包；UA/版本段的取值随后续分发包上调（现 5.13.2 / 2.185.0），
 // 只跟常量走，不代表头集也来自新版抓包。
 // 每个路径取的是该路径全部样本的**交集**（排除客户端按场景才加的偶发头，如 auxiliary
 // 链才有的差异），再剔除三类与网关环境相关、不该进黄金集的键：
@@ -54,6 +54,7 @@ var cnGoldenCases = []cnGolden{
 			"accept", "authorization", "acp-connection-id", "b3", "baggage",
 			"content-type", "traceparent", "user-agent",
 			"x-agent-intent", "x-agent-purpose", "x-agent-runtime", "x-agent-type",
+			"x-agent-core", "x-feature-module",
 			"x-b3-parentspanid", "x-b3-sampled", "x-b3-spanid", "x-b3-traceid",
 			"x-codebuddy-request", "x-conversation-id", "x-conversation-message-id",
 			"x-conversation-request-id", "x-domain", "x-ide-name", "x-ide-type",
@@ -66,16 +67,18 @@ var cnGoldenCases = []cnGolden{
 		},
 		values: map[string]string{
 			"accept":              "application/json",
-			"x-client-version":    "5.13.1",
+			"x-client-version":    "5.13.2",
 			"x-client-platform":   "windows",
 			"x-client-product":    "WorkBuddy",
 			"x-private-data":      "false", // 真机 false（模型优化开），不是 true
 			"x-agent-runtime":     "local-agent",
 			"x-agent-type":        "main",
+			"x-agent-core":        "agent-cli",
+			"x-feature-module":    "", // prepareContext 的 `eh ?? ""`：桌面端恒空值且照发
 			"x-codebuddy-request": "1",
-			"x-ide-version":       "5.13.1",
+			"x-ide-version":       "5.13.2",
 			"x-product":           "SaaS",
-			"user-agent":          "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+			"user-agent":          "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
 		},
 		// 客户端 chat 从不上浏览器语义头（node fetch，无同源概念）。
 		absent: []string{"origin", "referer", "accept-language", "x-machine-id", "x-session-id"},
@@ -92,10 +95,10 @@ var cnGoldenCases = []cnGolden{
 			"accept":            "application/json, text/plain, */*",
 			"content-type":      "application/json;charset=UTF-8",
 			"x-product":         "SaaS",
-			"x-client-version":  "5.13.1",
+			"x-client-version":  "5.13.2",
 			"x-client-platform": "windows",
 			"x-client-product":  "WorkBuddy",
-			"user-agent":        "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+			"user-agent":        "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
 		},
 		// 2026-10-30 复核：CN 5.9.3 全部 26 条 /v2/report（含登录前 2 条）**都没有**
 		// X-Requested-With。国际版那 10 条带它的样本属于 UA 首段驼峰的渲染器侧另一族，
@@ -114,10 +117,10 @@ var cnGoldenCases = []cnGolden{
 			"accept":            "application/json, text/plain, */*",
 			"content-type":      "application/json",
 			"x-product":         "SaaS",
-			"x-client-version":  "5.13.1",
+			"x-client-version":  "5.13.2",
 			"x-client-platform": "windows",
 			"x-client-product":  "WorkBuddy",
-			"user-agent":        "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+			"user-agent":        "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
 		},
 		absent: []string{
 			"x-codebuddy-request", "x-conversation-id", "x-conversation-request-id",
@@ -140,10 +143,10 @@ var cnGoldenCases = []cnGolden{
 			"accept":                "application/json, text/plain, */*",
 			"x-auth-refresh-source": "plugin",
 			"x-product":             "SaaS",
-			"x-client-version":      "5.13.1",
+			"x-client-version":      "5.13.2",
 			"x-client-platform":     "windows",
 			"x-client-product":      "WorkBuddy",
-			"user-agent":            "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+			"user-agent":            "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
 		},
 		absent: []string{"origin", "referer", "accept-language", "x-codebuddy-request", "x-requested-with"},
 	},
@@ -160,10 +163,10 @@ var cnGoldenCases = []cnGolden{
 		values: map[string]string{
 			"accept":            "application/json",
 			"content-type":      "application/json",
-			"x-client-version":  "5.13.1",
+			"x-client-version":  "5.13.2",
 			"x-client-platform": "windows",
 			"x-client-product":  "WorkBuddy",
-			"user-agent":        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36", // 签到族专用 UA（5.12.0 起，见 checkinUA）
+			"user-agent":        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36", // 签到族专用 UA（5.12.0 起，见 checkinUA）
 		},
 		absent: []string{"origin", "referer", "accept-language", "x-codebuddy-request"},
 	},
@@ -181,10 +184,10 @@ var cnGoldenCases = []cnGolden{
 			"accept":            "application/json, text/plain, */*",
 			"x-product":         "SaaS",
 			"x-requested-with":  "XMLHttpRequest",
-			"x-client-version":  "5.13.1",
+			"x-client-version":  "5.13.2",
 			"x-client-platform": "windows",
 			"x-client-product":  "WorkBuddy",
-			"user-agent":        "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+			"user-agent":        "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
 		},
 		absent: []string{"origin", "referer", "accept-language", "x-codebuddy-request"},
 	},

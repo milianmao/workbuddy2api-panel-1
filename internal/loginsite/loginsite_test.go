@@ -70,7 +70,11 @@ func TestEndpoints(t *testing.T) {
 		if want := s.API + "/v2/plugin/auth/token?state="; token != want {
 			t.Errorf("%s token=%q want %q", id, token, want)
 		}
-		if want := s.API + "/v2/plugin/login/account?state="; account != want {
+		// account 端点 2026-12-23 改口径：5.13.2 实际接线的
+		// AccountScopedExternalLinkAuthenticationProvider 打的是 /v2/plugin/account，
+		// **不带 state**（账号由 Bearer 定位）。legacy 的 login/account?state= 仍在
+		// app.asar 里并存，但真机此刻发的是前者。
+		if want := s.API + "/v2/plugin/account"; account != want {
 			t.Errorf("%s account=%q want %q", id, account, want)
 		}
 		apiHost := mustHost(t, s.API)
@@ -129,7 +133,7 @@ func TestCodeSemantics(t *testing.T) {
 // TestDecorateAuthURL 覆盖授权链接参数补齐（对齐官方 appendHostLoginJourneyParams /
 // appendAuthUrlParams）：
 //
-//   - version：所有已复核站点都补（CN 5.13.1 / GL 5.12.5）——真机两侧链接都带它；
+//   - version：所有已复核站点都补（CN 5.13.2 / GL 5.12.5）——真机两侧链接都带它；
 //     CN 授权页还会把它转给 console/auth/risk-context。
 //   - loginSessionId：与 nonce 同一道闸，只对 platform=workbuddy（CN）补；真机国际版
 //     链接（platform=workbuddy-ai）没有这个参数。
@@ -268,7 +272,7 @@ func TestClientUA(t *testing.T) {
 // TestEndpointHeaders 设备码三端点的出站头族必须与真机一致：
 // 桌面端 RPC 族 UA、宽松 Accept、X-Product，且**不含**浏览器痕迹。
 //
-// 2026-10-30 双版本抓包：auth/state、auth/token、login/account 三条由桌面端
+// 2026-10-30 双版本抓包：auth/state、auth/token、account 三条由桌面端
 // node fetch 发出，逐条确认无 Origin / Referer / X-Requested-With；
 // UA 是 WorkBuddy 桌面端 RPC 族，不是 `CLI/<ver> CodeBuddy/<ver>`。
 //
@@ -309,15 +313,20 @@ func TestEndpointHeaders(t *testing.T) {
 
 // TestLoginEndpointHeaderVariants 三条端点的差异头（真机逐条核对）。
 //
-//	auth/state       x-domain + 4 个 x-no-* + x-custom-channel-id + x-device-token
-//	auth/token       4 个 x-no-*（**唯一没有 x-domain 的端点**）
-//	login/account    x-domain + Bearer + 3 个 x-no-*（无 x-no-authorization）
+//	auth/state       x-domain + 5 个 x-no-* + x-custom-channel-id + x-device-token
+//	auth/token       5 个 x-no-*（**唯一没有 x-domain 的端点**）
+//	account          x-domain + Bearer + 4 个 x-no-*（无 x-no-authorization）
+//
+// 5 个 / 4 个里的第 5 / 第 4 个是 **x-no-tenant-id**（5.13.2 起，账号域提供者的口径）：
+// 它是「别给我注入 X-Tenant-Id」的闸门，缺了它上游会按企业号身份补 X-Tenant-Id，
+// 与「账号信息还没落库」这层语义矛盾。
 func TestLoginEndpointHeaderVariants(t *testing.T) {
 	s := For(SiteCN)
 
 	st := s.HeadersForState("v3:abc")
 	for _, k := range []string{"X-Domain", "X-No-Authorization", "X-No-User-Id",
-		"X-No-Enterprise-Id", "X-No-Department-Info", "X-Custom-Channel-Id", "X-Device-Token"} {
+		"X-No-Enterprise-Id", "X-No-Department-Info", "X-No-Tenant-Id",
+		"X-Custom-Channel-Id", "X-Device-Token"} {
 		if st[k] == "" {
 			t.Errorf("auth/state 缺 %s", k)
 		}
@@ -334,7 +343,8 @@ func TestLoginEndpointHeaderVariants(t *testing.T) {
 	if got := tk["X-Domain"]; got != "" {
 		t.Errorf("auth/token 真机无 X-Domain，实际 %q", got)
 	}
-	for _, k := range []string{"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info"} {
+	for _, k := range []string{"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id",
+		"X-No-Department-Info", "X-No-Tenant-Id"} {
 		if tk[k] != "true" {
 			t.Errorf("auth/token %s=%q want true", k, tk[k])
 		}
@@ -345,17 +355,17 @@ func TestLoginEndpointHeaderVariants(t *testing.T) {
 
 	ac := s.HeadersForAccount("AT")
 	if got := ac["Authorization"]; got != "Bearer AT" {
-		t.Errorf("login/account Authorization=%q want Bearer AT", got)
+		t.Errorf("account Authorization=%q want Bearer AT", got)
 	}
 	if got := ac["X-Domain"]; got != "www.workbuddy.cn" {
-		t.Errorf("login/account X-Domain=%q want www.workbuddy.cn", got)
+		t.Errorf("account X-Domain=%q want www.workbuddy.cn", got)
 	}
 	if ac["X-No-Authorization"] != "" {
-		t.Errorf("login/account 已带 Bearer，不应发 X-No-Authorization")
+		t.Errorf("account 已带 Bearer，不应发 X-No-Authorization")
 	}
-	for _, k := range []string{"X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info"} {
+	for _, k := range []string{"X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info", "X-No-Tenant-Id"} {
 		if ac[k] != "true" {
-			t.Errorf("login/account %s=%q want true", k, ac[k])
+			t.Errorf("account %s=%q want true", k, ac[k])
 		}
 	}
 }

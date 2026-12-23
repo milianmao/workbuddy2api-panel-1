@@ -32,9 +32,11 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/balance"
 	"github.com/misakano7545/workbuddy2api-panel/internal/credithist"
+	"github.com/misakano7545/workbuddy2api-panel/internal/deviceid"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/panel"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/presence"
 	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
 	"github.com/misakano7545/workbuddy2api-panel/internal/redisstore"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
@@ -152,6 +154,12 @@ func main() {
 		log.Fatalf("load auths: %v", err)
 	}
 	log.Printf("loaded %d account(s) from %s", len(auths), cfg.AuthDir)
+
+	// 设备身份（5.13.2 设备上报头 + 存在链指纹）的配置目录指向 state 同目录：随状态
+	// 一起持久化，容器/迁移时身份不漂。必须在**任何** deviceid.Default().ID()/Name()/
+	// ReportHeaders() 调用之前设置——身份是记忆化的，晚了不会重新解析。
+	// 环境变量 WORKBUDDY_DEVICE_ID / WORKBUDDY_CONFIG_DIR 优先于本行（桌面端同款）。
+	deviceid.SetDefaultConfigDir(stateSibling(cfg.StateFile, "device"))
 
 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
@@ -455,7 +463,7 @@ func main() {
 		WebActivityDisabled: !cfg.Schedule.WebActivityEnabled,
 		KeepaliveDisabled:   !cfg.Schedule.KeepaliveEnabled,
 		GrowthDisabled:      !cfg.Schedule.GrowthEnabled,
-		// 周期保活只刷新临期凭证（默认 7 天窗口）；面板手动全量保活不受影响。
+		// 周期保活只刷新临期凭证（默认 30 天窗口）；面板手动全量保活不受影响。
 		KeepaliveRefreshWindow: cfg.KeepaliveRefreshWindowDur,
 		// 保号类四任务是否覆盖禁用账号（缺省 false = 禁用即跳过，保持既有行为）。
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
@@ -869,6 +877,13 @@ func main() {
 	}
 	defer pn.StopTaskJobs()
 	pn.ResumeTaskJobs()
+	// 会话存在链（对齐 5.13.2 SessionPresenceService）：每个登录态账号每指纹上报一次
+	// 设备、之后按上游给的间隔打心跳。面板此前整条链不存在——上游看到的是「登录了却
+	// 从不上线」的机器，这是「账号一直被踢下线」最直接的行为差异。恒开，不加配置项。
+	// 标记目录与 state 同目录；ctx 取消时停掉全部链。
+	pres := presence.New(p, up, deviceid.Default(), stateSibling(cfg.StateFile, "presence"))
+	pres.IncludeDisabled = cfg.Schedule.IncludeDisabledInTasks
+	go pres.Run(ctx)
 	go sch.Run(ctx)
 	sch.SetJitter(cfg.Schedule.BalanceRefreshJitterPermill, cfg.Schedule.TaskSweepJitterPermill)
 	sch.SetMakeupCardsPerRound(cfg.Schedule.MakeupCardsPerRound)

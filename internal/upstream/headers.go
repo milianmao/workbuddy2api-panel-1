@@ -21,13 +21,17 @@ const (
 	// 取值来源：官方分发包 resources/install-manifest.json（appVersion）+ cli/product.json
 	// （genieVersion）+ cli/package.json（内置 @genie/agent-cli 版本，即 UA 的 CLI 段）。
 	//
-	//	国内版 WorkBuddy      5.13.1 / CLI 2.185.0（endpoint www.workbuddy.cn）
+	//	国内版 WorkBuddy      5.13.2 / CLI 2.185.0（endpoint www.workbuddy.cn）
 	//	国际版 WorkBuddy AI   5.12.5 / CLI 2.181.0（endpoint www.workbuddy.ai）
 	//
-	// 国内版 5.13.1 证据（2026-12-16 拆本机 C:/Program Files/WorkBuddy/versions/5.13.1）：
-	//   install-manifest appVersion = 5.13.1；cli/product.json genieVersion = 5.13.1
-	//   （commit 61cd03a9…、date 2026-12-10T10:24:08.490Z）；cli/package.json
-	//   @genie/agent-cli = 2.185.0；动态抓包实测 UA 为 `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`。
+	// 国内版 5.13.2 证据（2026-12-23 拆 5.13.2 分发包 app.asar 的 cli/product.json）：
+	//   genieVersion = 5.13.2；commit = 396a5079cb16c7d9d49ab5d5883f41eebff8c92c；
+	//   date = 2026-12-16T13:08:03.995Z；cli/package.json @genie/agent-cli = 2.185.0（未变）。
+	//   UA 段按客户端 resolveBundledCliUserAgent() 的拼法取 `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`
+	//   （静态取值，未重抓 5.13.2 的动态包）。
+	//   上一版 5.13.1（2026-12-16 拆 C:/Program Files/WorkBuddy/versions/5.13.1）：
+	//   install-manifest appVersion = 5.13.1；genieVersion = 5.13.1（commit 61cd03a9…、
+	//   date 2026-12-10T10:24:08.490Z）；@genie/agent-cli = 2.185.0。
 	//
 	// 国际版 5.12.5 静态证据（2026-12-16 拆本机 D:/software/WorkBuddyAI/versions/5.12.5）：
 	//   install-manifest appVersion = 5.12.5；cli/product.json genieVersion = 5.12.5
@@ -55,10 +59,10 @@ const (
 	// injectClientIdentityHeaders；X-Device-Token 仍不发——取值只有客户端 Turing SDK
 	// 能产，网关没有等价来源，账号配了 device_token 时才由 injectDeviceToken 带上。
 	// 抓包证据与结论见 docs/issue-257-client-identity.md。
-	defaultClientVersionCN     = "5.13.1"
+	defaultClientVersionCN     = "5.13.2"
 	defaultClientVersionGlobal = "5.12.5"
 	// defaultCliVersion* 出站 UA 中 `CLI/<ver>` 段版本 = 各分发包内置的 @genie/agent-cli，
-	// **随包走、不是一个全局值**：CN 5.13.1 带 2.185.0，GL 5.12.5 带 2.181.0。
+	// **随包走、不是一个全局值**：CN 5.13.2 带 2.185.0，GL 5.12.5 带 2.181.0。
 	// config upstream.cli_version 可覆盖。
 	defaultCliVersionCN     = "2.185.0"
 	defaultCliVersionGlobal = "2.181.0"
@@ -94,7 +98,7 @@ func originRefererFor(a *auth.Auth) string {
 }
 
 // clientVersion 生效的 WorkBuddy 客户端版本：Client.ClientVersion 非空则取之，
-// 否则按 realm 取内置默认（CN 5.13.1 / global 5.12.5）。
+// 否则按 realm 取内置默认（CN 5.13.2 / global 5.12.5）。
 func (c *Client) clientVersion(a *auth.Auth) string {
 	if c != nil && c.ClientVersion != "" {
 		return c.ClientVersion
@@ -183,11 +187,11 @@ func (c *Client) dropClientIdentityHeaders(req *http.Request) {
 //
 // 首段**恒为驼峰 `WorkBuddy`**，只有第二段随 realm 换品牌：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	global 5.8.4 → WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.165.0
 //
 // 2026-10-28 国内版 **5.9.3** 真机抓包复核（/v2/chat/completions ×7）实测仍是上式，
-// 客户端与 CLI 版本段同步升到 5.13.1 / 2.185.0。
+// 客户端与 CLI 版本段同步升到 5.13.2 / 2.185.0。
 //
 // 2026-10-21 国际版 5.8.4 GUI 真机抓包（/v2/chat/completions，主对话 + 标题生成
 // 两条）实测即为上式：官方 chat 走 OpenAI SDK（请求带 x-stainless-* 头），SDK 的
@@ -233,7 +237,7 @@ func (c *Client) defaultWorkBuddyUA() string {
 // v3ProbeUA /v3/config 目录探测的官方 UA（真机实测形态）。
 //
 // 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 均改为 RPC 层三段式
-// （CN `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`；
+// （CN `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`，版本段随分发包升到 5.13.2；
 //  GL `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`），并带 X-Requested-With。
 //
 // 历史反例（保留警示）：更早的 `CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0` 与
@@ -264,7 +268,7 @@ func (c *Client) v3ProbeUALite(a *auth.Auth) string {
 // RPC 族覆盖 /v2/report、/v2/chat/busy、/console/as/*、/v2/plugin/auth/token/refresh、
 // /v2/as/scheduler/tasks、/v2/user-asset/*、/portal/*：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	global 5.9.4 → workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0
 //
 // CN 下与 userAgent() 同值（品牌段本来就是驼峰），只有 global 会分叉——旧实现让
@@ -318,6 +322,7 @@ func isCheckinPath(p string) bool {
 // 其余 billing 调用仍是 axios 实例。2026-12-16 动态抓包实测（checkin-activity-status）：
 //
 //	CN: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
+//	    （版本段随分发包升到 5.13.2，Chromium/Electron 段不变）
 //	GL: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
 func (c *Client) checkinUA(a *auth.Auth) string {
 	if c == nil || c.attributionClientName() == "SaaS" {
@@ -611,7 +616,7 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	// `WorkBuddy/<ver>`，第二段才是品牌 slug——与 RPC/REST 层（首段即 slug，见
 	// rpcUAFor）不同。CommonHeaders 已按 RPC 形态设过，这里按 chat 形态覆盖。
 	//
-	//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+	//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 	//	global 5.9.4 → WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0
 	//
 	// 2026-10-30 双版本真机 /v2/chat/completions 实测即上式（同一会话里 RPC 族
@@ -675,6 +680,30 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	c.injectConversationHeaders(req, a.UID, meta)
 	// SDK / agent 段指纹头（x-stainless-* / x-agent-type / x-agent-intent）。
 	c.injectClientSDKHeaders(req, meta.AgentType)
+	// X-Agent-Core / X-Feature-Module：cli/dist prepareContext 尾部无条件写这两个头
+	// （5.13.2 bundle idx 4606830，逐字）：
+	//
+	//	this.setHeaderCaseInsensitive(Q, AGENT_CORE_HEADER, "agent-cli")
+	//	this.setHeaderCaseInsensitive(Q, FEATURE_MODULE_HEADER, eh ?? "")
+	//
+	// setHeaderCaseInsensitive 是「先删同名大小写变体、再赋值」，所以 **空串照样上线**
+	// —— 缺这个头比多一个头更像自造。X-Feature-Module 的取值 eh 来自
+	// resolveFeatureModule({featureModule, ideType, ideName})（bundle 模块 67530）：
+	//
+	//	if (t.featureModule) return t.featureModule
+	//	return isCliIdentity(t.ideType) && isCliIdentity(t.ideName) ? "cli_local" : undefined
+	//
+	// 其中 isCliIdentity 是 `t.trim().toLowerCase() === "cli"`。桌面端这条链的
+	// ideType / ideName 都是 "WorkBuddy"（见 injectAttribution），两个都不是 "cli"，
+	// 且 telemetryClientInfo 里没有 featureModule 段 —— main/*.js 全库零命中
+	// `featureModule`，唯一带 telemetryClientInfo 的 main/server.js 只传 {channel}
+	// （Claw/IM 那条链）。故 eh 恒为 undefined，落在 `eh ?? ""` 上就是空串。
+	//
+	// 注意另一条 buildConversationHeaders（bundle idx 7298634）是
+	// `Z && (q[FEATURE_MODULE_HEADER] = Z)` 的**条件**写法，取不到就不发；它不是
+	// 本函数对应的链（prepareContext 才是 chat 出站那条），别拿它的条件形态来推。
+	req.Header.Set("X-Agent-Core", agentCoreCLI)
+	req.Header.Set("X-Feature-Module", "")
 	// X-CodeBuddy-Request: 1 —— 5.9.3 真机**仅 chat** 携带（真机为小写键，HTTP 头大小写
 	// 不敏感，等价）。其余业务路径不带，故从 CommonHeaders 移到这里。
 	c.injectCodeBuddyRequest(req)
@@ -897,6 +926,10 @@ func (c *Client) injectClientSDKHeaders(req *http.Request, agentType string) {
 // agentRuntimeLocal 出站 X-Agent-Runtime 取值（桌面端本地 agent）。
 const agentRuntimeLocal = "local-agent"
 
+// agentCoreCLI 出站 X-Agent-Core 取值：cli/dist prepareContext 里写死的字面量，
+// 不是配置项（5.13.2 bundle idx 4606830）。
+const agentCoreCLI = "agent-cli"
+
 // injectBaggage 注入 W3C `baggage` 头，对齐客户端 chat 出站形态。
 //
 // 5.9.3 真机逐字（main 与 auxiliary 两条链同形）：
@@ -1050,7 +1083,7 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("X-Request-ID", session.NewTraceID())
 	// X-CodeBuddy-Request：billing 族**不发**。Accept-Language 只在
 	// get-user-resource-{summary,paid-packages,free-packages} 三条上出现（2026-12-16
-	// CN/GL 5.13.1/5.12.5 动态抓包：CN zh、GL en）；其余 billing 路径不发。
+	// CN/GL 5.13.2/5.12.5 动态抓包：CN zh、GL en）；其余 billing 路径不发。
 	if p := req.URL.Path; strings.HasSuffix(p, "/billing/meter/get-user-resource-summary") ||
 		strings.HasSuffix(p, "/billing/meter/get-user-resource-paid-packages") ||
 		strings.HasSuffix(p, "/billing/meter/get-user-resource-free-packages") {
@@ -1094,12 +1127,31 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 //
 //	Accept: application/json, text/plain, */*
 //	Content-Type: application/json
-//	X-Requested-With: XMLHttpRequest
 //	X-Domain: www.workbuddy.cn        X-Product: SaaS
 //	X-Refresh-Token / X-Auth-Refresh-Source: plugin
 //	X-Request-ID / User-Agent(三段) / Authorization / X-User-Id
 //
-// 客户端这条路径**不发** X-CodeBuddy-Request 与 Accept-Language，且 body 是 `{}`。
+// 客户端这条路径**不发** X-CodeBuddy-Request、X-Requested-With 与 Accept-Language
+// （cn_contract_test 的 absent 列表钉死），且 body 是 `{}`。
+//
+// 三个容易被误判的点，写死在这里：
+//
+//  1. Authorization 必带。provider 自己的 headers 对象里确实没有它，但 axios 实例上
+//     挂着 AuthenticationHttpInterceptor（main/common2.js idx 86387），它对**每一条**
+//     请求注入 `Authorization: Bearer <AT>` / X-User-Id / X-Enterprise-Id /
+//     X-Department-Info / X-Tenant-Id——各自由自己的 X-No-* 哨兵把关，而 refresh
+//     一个哨兵都不发。TOKEN_REFRESH_PATH_PATTERN（/^\/v2(\/[^/]+)?\/auth\/token\/refresh$/）
+//     只用来跳过 waitForSessionRefresh()，**不抑制注入**。5.9.4 真机夹具
+//     testdata/official_gl_refresh_head.txt 也确实带 `Authorization: Bearer`。
+//  2. **不发**链路头（X-Trace-ID / b3 / X-B3-*）。refresh 的 headers 末段是
+//     `...t.traceSpan.requestHeaders`，本机 5.13.2 日志里 `[TracingService] Tracing is
+//     disabled`（08:59:00.648 / 09:07:31.943）且 `[AuthRefresh] started` 的 traceId 位为空
+//     ⇒ createTrace 走 EmptyTrace，EmptySpan.requestHeaders 返回 `{}`。5.9.4 真机夹具
+//     同样一条链路头都没有。补上这六个只会更像自造。
+//  3. X-Tenant-Id 与 X-Device-Token 必带（前者由上面那个拦截器注入，后者由
+//     outbound-headers 的设备令牌 provider 按 **origin** 注入——device-token.js 的
+//     scenario 表里 `/auth/token/refresh$` 归 `token-refresh` 档，3000ms 预算，
+//     isDeviceTokenOrigin 只比 origin 不比 path，故这条路径在覆盖范围内）。
 func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	c.CommonHeaders(req, a)
 	// Accept 用客户端值（CommonHeaders 发的是收窄后的 application/json）。
@@ -1107,6 +1159,9 @@ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("X-Refresh-Token", a.RefreshToken)
 	if a.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
+		// X-Tenant-Id 与 X-Enterprise-Id 同值（同 BillingHeaders 口径）：拦截器两条
+		// 都注入，旧实现只发前者，企业号 refresh 少一个必带头。
+		req.Header.Set("X-Tenant-Id", a.EnterpriseID)
 	}
 	// X-Auth-Refresh-Source 对齐官方客户端 refresh 渠道标识 "plugin"（D3）。
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
@@ -1130,4 +1185,8 @@ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	} else {
 		req.Header.Set("X-Domain", c.chatHost(a))
 	}
+	// 设备风控头：refresh 同样是 origin 覆盖范围（见上方第 3 点）。取不到 token 时
+	// 不发——真机此时发的是 `X-Device-Token-Error: TURING_*`，网关没有 Turing SDK，
+	// 伪造一个错误码比不发更假。
+	c.injectDeviceToken(req, a)
 }

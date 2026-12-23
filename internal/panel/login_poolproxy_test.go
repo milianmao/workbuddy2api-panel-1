@@ -31,7 +31,7 @@ func loginFakeUpstream(t *testing.T) *httptest.Server {
 			fmt.Fprintf(w, `{"code":0,"msg":"OK","data":{"state":"st-proxy","authUrl":"%s/login?state=st-proxy"}}`, base)
 		case strings.HasSuffix(r.URL.Path, "/v2/plugin/auth/token"):
 			fmt.Fprint(w, `{"code":0,"msg":"OK","data":{"accessToken":"at-1","refreshToken":"rt-1","expiresIn":3600}}`)
-		case strings.HasSuffix(r.URL.Path, "/v2/plugin/login/account"):
+		case strings.HasSuffix(r.URL.Path, "/v2/plugin/account"):
 			fmt.Fprint(w, `{"code":0,"msg":"OK","data":{"uid":"uid-proxy-1","nickname":"newbie"}}`)
 		default:
 			fmt.Fprint(w, `{"code":50000,"msg":"unsupported in test"}`)

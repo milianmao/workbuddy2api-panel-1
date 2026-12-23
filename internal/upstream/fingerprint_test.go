@@ -26,13 +26,13 @@ func globalAuth() *auth.Auth {
 //
 // 2026-12-16 国内 5.13.1 动态抓包：真机 /v3/config 改为三段式 RPC UA
 // （并带 X-Requested-With），不再是旧的两段式。
-const v3ProbeUACNForTest = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
+const v3ProbeUACNForTest = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
 
 // TestUARealmBrand 首段恒驼峰 WorkBuddy，只有第二段品牌随 realm 变。
 //
 // 2026-10-30 双版本真机抓包（chat 链 /v2/chat/completions）：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	global 5.12.5 → WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // 关键：首段永远是驼峰 `WorkBuddy`——官方 chat 走 OpenAI SDK 的 buildUserAgent，
@@ -42,7 +42,7 @@ func TestUARealmBrand(t *testing.T) {
 	c := New()
 
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
-	if got, want := c.userAgent(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.userAgent(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN UA=%q want %q", got, want)
 	}
 	if got, want := c.userAgent(globalAuth()), "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
@@ -60,7 +60,7 @@ func TestUARealmBrand(t *testing.T) {
 //
 // 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 均为三段 RPC UA：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	global 5.12.5 → workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // 更早的 `CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0` /
@@ -69,14 +69,14 @@ func TestV3ProbeUAOfficial(t *testing.T) {
 	c := New()
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
 
-	if got, want := c.v3ProbeUA(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.v3ProbeUA(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN v3ProbeUA=%q want %q", got, want)
 	}
 	if got, want := c.v3ProbeUA(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global v3ProbeUA=%q want %q", got, want)
 	}
 	// 第二路与主路同串（真机只有这一种形态；双路只为沿用 global 的并集调用链）。
-	if got, want := c.v3ProbeUALite(cn), "WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.v3ProbeUALite(cn), "WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN v3ProbeUALite=%q want %q", got, want)
 	}
 	// 任何一路都不许再出现 CodeBuddy 字面量。
@@ -241,7 +241,7 @@ func TestDesktopReportDomainIsHost(t *testing.T) {
 //
 // 2026-10-20 双版本真机抓包（同一台机器）：
 //
-//	CN     ideVersion 5.13.1 commit 61cd03a9… releaseDate 1796898248490，**带** qimei36
+//	CN     ideVersion 5.13.2 commit 396a5079… releaseDate 1797426483995，**带** qimei36
 //	global ideVersion 5.8.4 commit 73952edb48da… releaseDate 1792063084107，**无** qimei36
 //
 // 键数差集恰好只有 qimei36（CN 28 键 / GL 27 键）。此前不分档、恒用 GL 的三元组，
@@ -256,7 +256,7 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 		qimei   bool
 	}{
 		{"CN", &auth.Auth{UID: "u-c", AccessToken: "at", Nickname: "cn"},
-			"5.13.1", "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b", 1796898248490, true},
+			"5.13.2", "396a5079cb16c7d9d49ab5d5883f41eebff8c92c", 1797426483995, true},
 		{"global", globalAuth(),
 			"5.12.5", "fa32a818e8923b79bf4e17240ef9391f9ed128cb", 1797266420316, false},
 	}
@@ -293,7 +293,7 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 // TestDesktopUAPerRealm 桌面端 UA 的品牌段与客户端版本都跟着 realm 走。
 func TestDesktopUAPerRealm(t *testing.T) {
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
-	if got, want := desktopUAFor(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := desktopUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN desktop UA=%q want %q", got, want)
 	}
 	if got, want := desktopUAFor(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
@@ -303,7 +303,7 @@ func TestDesktopUAPerRealm(t *testing.T) {
 	if got, want := (&Client{}).rpcUAFor(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global rpc UA=%q want %q", got, want)
 	}
-	if got, want := (&Client{}).rpcUAFor(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := (&Client{}).rpcUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN rpc UA=%q want %q（CN 下与 chat 同值）", got, want)
 	}
 }

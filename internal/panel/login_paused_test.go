@@ -33,7 +33,7 @@ func TestOAuthLoginParksAccountPaused(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"data":{"state":"st-1","authUrl":"https://example.invalid/auth?state=st-1"}}`))
 		case "/v2/plugin/auth/token":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"at-oauth","refreshToken":"rt-oauth","expiresIn":3600,"domain":"www.codebuddy.cn"}}`))
-		case "/v2/plugin/login/account":
+		case "/v2/plugin/account":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"uid":"` + uid + `","nickname":"OAuth新号"}}`))
 		default:
 			http.NotFound(w, r)

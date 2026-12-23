@@ -90,6 +90,10 @@ func main() {
 			fmt.Printf("刷新 token 失败 uid=%s: %v\n", a.UID[:8], err)
 			os.Exit(1)
 		}
+		// 上游会轮换 RT：不落盘的话下次跑这个探针就拿旧 RT 刷新 = 账号真死。
+		if err := a.SaveAtomicRetry(); err != nil {
+			fmt.Printf("落盘失败 uid=%s: %v\n", a.UID[:8], err)
+		}
 	}
 	steps := []struct {
 		label string
