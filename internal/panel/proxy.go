@@ -48,6 +48,13 @@ type proxyItem struct {
 	// Exit 出口画像（国家 / 住宅或机房 / ISP / ASN），来自上游 3d0f293 的 ip-api 观测。
 	// 空字段 = 不知道，不是「没问题」；前端只在 ip 非空时渲染这一行。
 	Exit proxypool.ExitInfo `json:"exit"`
+	// Name / BoundCount / RegionKey / RegionLabel：与上游 View 对齐的字段，供
+	// 地区分组（proxyGroups / 按地区自动分配）与下拉选项文案使用；tag/accounts
+	// 保留本仓旧字段名兼容既有前端与测试。
+	Name        string `json:"name"`
+	BoundCount  int    `json:"bound_count"`
+	RegionKey   string `json:"region_key"`
+	RegionLabel string `json:"region_label"`
 }
 
 // subItem 订阅行。
@@ -69,18 +76,22 @@ func (p *Panel) proxiesList(w http.ResponseWriter, r *http.Request) {
 	items := make([]proxyItem, 0, len(snap.Proxies))
 	for _, v := range snap.Proxies {
 		it := proxyItem{
-			ID:        v.ID,
-			Tag:       v.Name,
-			Type:      v.Protocol,
-			Enabled:   v.Enabled,
-			LatencyMS: int(v.LatencyMS),
-			CheckedAt: v.CheckedAt.Unix(),
-			Fails:     v.Failures,
-			Accounts:  v.BoundCount,
-			Status:    v.Status,
-			LastError: v.LastError,
-			Successes: v.Successes,
-			Exit:      v.Exit,
+			ID:          v.ID,
+			Tag:         v.Name,
+			Type:        v.Protocol,
+			Enabled:     v.Enabled,
+			LatencyMS:   int(v.LatencyMS),
+			CheckedAt:   v.CheckedAt.Unix(),
+			Fails:       v.Failures,
+			Accounts:    v.BoundCount,
+			Status:      v.Status,
+			LastError:   v.LastError,
+			Successes:   v.Successes,
+			Exit:        v.Exit,
+			Name:        v.Name,
+			BoundCount:  v.BoundCount,
+			RegionKey:   v.RegionKey,
+			RegionLabel: v.RegionLabel,
 		}
 		if p.cfg.NodeBridge != nil {
 			if m, ok := p.cfg.NodeBridge.Meta(v.URL); ok {
@@ -105,7 +116,12 @@ func (p *Panel) proxiesList(w http.ResponseWriter, r *http.Request) {
 	if realms == nil {
 		realms = map[string]proxypool.Binding{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxies": items, "subs": subs, "realms": realms})
+	bindings := snap.Bindings
+	if bindings == nil {
+		bindings = map[string]proxypool.Binding{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxies": items, "subs": subs, "realms": realms,
+		"bindings": bindings, "health": snap.Health})
 }
 
 // proxiesImport POST /panel/api/proxies {text} → {ok,total,imported,skipped,errors}。
@@ -421,6 +437,44 @@ func (p *Panel) realmProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// proxyTagOfItem 节点 id → 展示 tag（优先机场订阅名，回落节点名）。
+func (p *Panel) proxyTagOfItem(id string) string {
+	if id == "" || p.cfg.ProxyPool == nil {
+		return ""
+	}
+	for _, v := range p.cfg.ProxyPool.Snapshot().Proxies {
+		if v.ID != id {
+			continue
+		}
+		if p.cfg.NodeBridge != nil {
+			if m, ok := p.cfg.NodeBridge.Meta(v.URL); ok && strings.TrimSpace(m.Tag) != "" {
+				return m.Tag
+			}
+		}
+		return v.Name
+	}
+	return ""
+}
+
+// proxyHealth PUT /panel/api/proxies/health：保存自动测活设置（含地区分配的
+// max_bindings_per_proxy 与旧式自动绑定改绑 rebind_minutes）。
+func (p *Panel) proxyHealth(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ProxyPool == nil {
+		writeErr(w, http.StatusNotImplemented, "proxypool not available")
+		return
+	}
+	var body proxypool.Settings
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if err := p.cfg.ProxyPool.Configure(body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // accountBindProxy POST /panel/api/accounts/{uid}/bind_proxy
 // body {"proxy_id":"abc"}（绑定固定出口）/ {"proxy_id":""}（解绑=默认随机）
 // / {"mode":"direct"}（强制直连）。
@@ -437,9 +491,25 @@ func (p *Panel) accountBindProxy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProxyID string `json:"proxy_id"`
 		Mode    string `json:"mode"`
+		Region  string `json:"region"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.Mode == "region" {
+		region := strings.TrimSpace(req.Region)
+		if region == "" {
+			writeErr(w, http.StatusBadRequest, "region is required")
+			return
+		}
+		id, err := p.cfg.ProxyPool.BindAutoByRegion(uid, region)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		log.Printf("panel: bind_proxy uid=%s mode=region region=%q proxy_id=%q", uid, region, id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxy_id": id, "mode": "region", "proxy_tag": p.proxyTagOfItem(id)})
 		return
 	}
 	bind := proxypool.Binding{Mode: "random"}
