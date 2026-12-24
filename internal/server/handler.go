@@ -1279,17 +1279,19 @@ func (h *Handler) paidVariantEntries() []map[string]any {
 }
 
 // fetchGlobalModels 返回 global 模型名单（纯动态探测结果）及被探测账号。
-// 缓存/失败回落封在 upstream.FetchGlobalModels（内部 1h + 5min 负缓存）。
+// 缓存/失败回落/多号顺延封在 upstream.FetchGlobalModelsAny（内部 1h + 5min 负缓存，
+// 首号失败顺延下一个号，最多 upstream.CatalogProbeAccounts 个）。
 // 本方法只负责"何时探测"：池中无 global 账号 → 空名单 + nil 账号（零上游调用）。
 // 返回的 acct 供调用方在同一账号上取富 ModelInfo（FetchGlobalModelInfos 与
 // FetchGlobalModels 共享缓存，不会触发第二次上游探测）。
 // GlobalEnabled=false 时 modelList 已不进入本分支（逃生门在调用方 gate）。
 func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "global")
-	if acct == nil {
+	accts := h.cfg.Pool.RealmAuths("global", upstream.CatalogProbeAccounts)
+	if len(accts) == 0 {
 		return nil, nil
 	}
-	return h.cfg.Upstream.FetchGlobalModels(acct), acct
+	names, used := h.cfg.Upstream.FetchGlobalModelsAny(accts)
+	return names, used
 }
 
 // fetchDynamicModels 从候选 CN 账号拉模型列表（含 contextWindow/maxTokens），缓存 10min。
