@@ -31,6 +31,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -1185,6 +1186,10 @@ type Client struct {
 	// nil = 拿不到凭证 → 3D 一律回 503，不发请求。启动期挂载；凭证内容不进日志、
 	// 不进错误串、不落盘。
 	ThreeDCredential ThreeDCredential
+
+	// Qimei 国内版设备指纹缓存（见 internal/qimei）。nil = 不注入 qimei36 字段
+	//（测试构造的裸 Client、显式关闭）。装配期挂载、运行期只读。
+	Qimei *qimei.Store
 }
 
 // acctClientPair 某出口的双 http.Client（常规 + chat 流式），随 transport 实例一起更新。

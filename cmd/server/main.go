@@ -37,6 +37,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/panel"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/presence"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
 	"github.com/misakano7545/workbuddy2api-panel/internal/redisstore"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
@@ -93,6 +94,18 @@ func stateSibling(stateFile, name string) string {
 		return name
 	}
 	return filepath.Join(dir, name)
+}
+
+// cnUIDs 挑出需要 qimei36 的账号：国内版且 uid 非空。国际版真机一条都不带这个字段，
+// 给它签发等于凭空造一个不存在的设备。
+func cnUIDs(auths []*auth.Auth) []string {
+	out := make([]string, 0, len(auths))
+	for _, a := range auths {
+		if a != nil && a.UID != "" && !a.IsGlobal() {
+			out = append(out, a.UID)
+		}
+	}
+	return out
 }
 
 func main() {
@@ -160,6 +173,13 @@ func main() {
 	// ReportHeaders() 调用之前设置——身份是记忆化的，晚了不会重新解析。
 	// 环境变量 WORKBUDDY_DEVICE_ID / WORKBUDDY_CONFIG_DIR 优先于本行（桌面端同款）。
 	deviceid.SetDefaultConfigDir(stateSibling(cfg.StateFile, "device"))
+
+	// qimei36 国内版设备指纹（/v2/report 的 body 字段）。此前是 uid 的 sha256，尾部结构
+	// 与真值对不上（真值 pos24-28 恒为 10001/30001、pos31 恒为 1；哈希撞上约 1/52 万），
+	// 单看格式就能判掉。现改为按账号向 snowflake 签发一枚、落盘复用；签发在后台进行，
+	// 拿不到就省略该字段（桌面端 SDK 失败时同款行为），登录与上报都不因此阻塞。
+	qimeiStore := qimei.NewStore(stateSibling(cfg.StateFile, "device"))
+	qimeiStore.Prime(cnUIDs(auths)...)
 
 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
@@ -231,6 +251,7 @@ func main() {
 	}
 
 	up := upstream.New()
+	up.Qimei = qimeiStore
 	up.AccountQuotaCheck = p.CheckDailyQuota
 	up.AccountCreditObserver = p.RecordDailyCredit
 

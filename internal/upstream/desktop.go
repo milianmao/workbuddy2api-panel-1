@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -124,9 +125,17 @@ type DesktopEvent map[string]any
 
 // desktopFingerprint 公共桌面指纹字段（注入每个事件，覆盖同名业务键）。
 // 版本三元组按 realm 取（见 desktopTriple）；qimei36 仅国内版有（见下）。
-func desktopFingerprint(a *auth.Auth) map[string]any {
+func (c *Client) desktopFingerprint(a *auth.Auth) map[string]any {
 	now := time.Now().UnixMilli()
 	ver, commit, release := desktopTriple(a)
+	// 设备侧写与 qimei 签发画像同源（见 internal/qimei.ProfileFor）：qimei 说 i7-9700、
+	// 上报说 i5-11320H 这种自相矛盾，比缺字段更好认。国际版没有 qimei，画像没有来源，
+	// 沿用真机实测的固定值。
+	prof := qimei.ProfileFor(a.UID)
+	osVersion, cpuModel, cpuCores, memorySize := "10.0.28000", "11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz", 8, 16
+	if !a.IsGlobal() {
+		osVersion, cpuModel, cpuCores, memorySize = prof.OSBuild, prof.CPU, prof.Cores, prof.MemoryGB
+	}
 	fp := map[string]any{
 		"timezone":     "Asia/Shanghai",
 		"reportDelay":  2000,
@@ -147,19 +156,27 @@ func desktopFingerprint(a *auth.Auth) map[string]any {
 		"arch":         "x64",
 		// osVersion / cpuModel / cpuCores / memorySize 是真机上报名（5.8.4 实测）：
 		// 这些字段上游侧用于设备侧写，缺 cpuModel 是最明显的「非桌面端」特征。
-		"osVersion":  "10.0.28000",
-		"cpuModel":   "11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz",
-		"cpuCores":   8,
-		"memorySize": 16,
+		"osVersion":  osVersion,
+		"cpuModel":   cpuModel,
+		"cpuCores":   cpuCores,
+		"memorySize": memorySize,
 		"timestamp":  now,
 		"presentAt":  now,
 	}
 	// qimei36：腾讯设备标识（36 位小写十六进制）。2026-10-20 双版本抓包实测——
 	// 国内版每个 report 事件都带，国际版**一条都不带**（CN 28 键 vs GL 27 键，
 	// 差集恰好只有 qimei36）。故按 realm 条件注入：给国际版补这个键反而是伪造。
-	// 取值按 uid 稳定派生（同 deriveID 口径），保证同号跨重启恒同值。
+	//
+	// 取值来自 snowflake 现场签发（internal/qimei），**不再是 uid 的 sha256**：派生值
+	// 的尾部结构与真值对不上（真值 pos24-28 恒为 10001/30001、pos31 恒为 1、pos34-35
+	// 落在 {16,17,18,19,1e}，17/17 样本；哈希撞上的概率约 1/52 万），单看格式就能判掉。
+	//
+	// 拿不到时**省略这个键**（桌面端 SDK 失败时就是这个行为）：首次签发在后台进行，
+	// 本次上报照发不误，后续事件自动带上。编一个 hash 填进来比缺一个键更显眼。
 	if a != nil && !a.IsGlobal() {
-		fp["qimei36"] = deriveID(a, "qimei")
+		if q := c.Qimei.Get(a.UID); q != "" {
+			fp["qimei36"] = q
+		}
 	}
 	return fp
 }
@@ -171,7 +188,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	if len(events) == 0 {
 		return fmt.Errorf("desktop report: no events")
 	}
-	fp := desktopFingerprint(a)
+	fp := c.desktopFingerprint(a)
 	arr := make([]map[string]any, 0, len(events))
 	for _, ev := range events {
 		m := map[string]any{}

@@ -277,8 +277,8 @@ type chatRequestEvent struct {
 }
 
 // reportChatEventMap 把 chat 专属字段与设备/包指纹拼成一条完整事件（真机键集）。
-func reportChatEventMap(a *auth.Auth, ev chatRequestEvent) map[string]any {
-	m := desktopFingerprint(a) // 设备 + 包指纹（含 qimei36 / commit / releaseDate / cpu 等）
+func (c *Client) reportChatEventMap(a *auth.Auth, ev chatRequestEvent) map[string]any {
+	m := c.desktopFingerprint(a) // 设备 + 包指纹（含 qimei36 / commit / releaseDate / cpu 等）
 	m["eventCode"] = ev.EventCode
 	m["mode"] = ev.Mode
 	m["conversationId"] = ev.ConversationID
@@ -373,7 +373,7 @@ func (c *Client) ReportChatActivityModel(a *auth.Auth, conversationID, requestID
 		AgentName:             "cli",
 		AgentType:             "main",
 	}
-	raw, err := json.Marshal([]map[string]any{reportChatEventMap(a, ev)})
+	raw, err := json.Marshal([]map[string]any{c.reportChatEventMap(a, ev)})
 	if err != nil {
 		return err
 	}

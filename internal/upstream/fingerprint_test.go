@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 )
 
 func globalAuth() *auth.Auth {
@@ -247,6 +248,15 @@ func TestDesktopReportDomainIsHost(t *testing.T) {
 // 键数差集恰好只有 qimei36（CN 28 键 / GL 27 键）。此前不分档、恒用 GL 的三元组，
 // 等于给每个国内号都盖了国际版的包指纹；给 GL 补 qimei36 则是无中生有。
 func TestDesktopReportFingerprintPerRealm(t *testing.T) {
+	// 钉一枚真签发形状的 qimei36（尾部 10001 / pos31=1 / pos34-35=16），验证注入的是
+	// 缓存里的值而不是 uid 哈希。
+	const seeded = "3bcb619b2f13fa2853d527d8300016b1ac19"
+	store := qimei.NewStore(t.TempDir())
+	if err := store.Seed("u-c", seeded); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	c := &Client{Qimei: store}
+
 	cases := []struct {
 		name    string
 		auth    *auth.Auth
@@ -262,7 +272,7 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fp := desktopFingerprint(tc.auth)
+			fp := c.desktopFingerprint(tc.auth)
 			if fp["ideVersion"] != tc.ver || fp["extVersion"] != tc.ver {
 				t.Errorf("ideVersion/extVersion=%v/%v want %s", fp["ideVersion"], fp["extVersion"], tc.ver)
 			}
@@ -277,16 +287,62 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 				t.Fatalf("qimei36 存在性=%v want %v（CN 有 / global 无）", has, tc.qimei)
 			}
 			if tc.qimei {
-				s, _ := got.(string)
-				if len(s) != 36 {
-					t.Errorf("qimei36=%q 长度=%d want 36 hex", s, len(s))
+				if got != seeded {
+					t.Errorf("qimei36=%v want %s（缓存值，不是 uid 哈希）", got, seeded)
 				}
 				// 同号幂等：设备标识跨调用必须恒同值。
-				if again := desktopFingerprint(tc.auth)["qimei36"]; again != got {
+				if again := c.desktopFingerprint(tc.auth)["qimei36"]; again != got {
 					t.Errorf("qimei36 非幂等: %v vs %v", got, again)
 				}
 			}
 		})
+	}
+}
+
+// TestDesktopFingerprintOmitsUnmintedQimei 缓存里没有值时必须**省略** qimei36 键，
+// 而不是回退到 uid 哈希 —— 编一个假值比缺一个键更显眼（桌面端 SDK 失败时就是省略）。
+func TestDesktopFingerprintOmitsUnmintedQimei(t *testing.T) {
+	cn := &auth.Auth{UID: "u-fresh", AccessToken: "at", Nickname: "cn"}
+
+	// nil store（裸 Client / 显式关闭）同样省略。
+	if _, has := (&Client{}).desktopFingerprint(cn)["qimei36"]; has {
+		t.Error("未挂载 Qimei 时不应注入 qimei36")
+	}
+	// 缓存未命中：Get 立刻返回空（签发在后台），本次上报省略该键。
+	c := &Client{Qimei: qimei.NewStore(t.TempDir())}
+	if _, has := c.desktopFingerprint(cn)["qimei36"]; has {
+		t.Error("缓存未命中时不应注入 qimei36")
+	}
+	// 国际版一律不带。
+	if _, has := c.desktopFingerprint(globalAuth())["qimei36"]; has {
+		t.Error("国际版不应注入 qimei36")
+	}
+}
+
+// TestDesktopFingerprintDeviceProfileMatchesQimei 国内版的设备侧写必须与 qimei 签发
+// 画像同源：qimei 说 i7-9700、上报说 i5-11320H 这种自相矛盾比缺字段更好认。
+func TestDesktopFingerprintDeviceProfileMatchesQimei(t *testing.T) {
+	cn := &auth.Auth{UID: "u-prof", AccessToken: "at"}
+	c := &Client{Qimei: qimei.NewStore(t.TempDir())}
+	fp := c.desktopFingerprint(cn)
+	want := qimei.ProfileFor("u-prof")
+
+	if fp["cpuModel"] != want.CPU {
+		t.Errorf("cpuModel=%v want %v", fp["cpuModel"], want.CPU)
+	}
+	if fp["cpuCores"] != want.Cores {
+		t.Errorf("cpuCores=%v want %d", fp["cpuCores"], want.Cores)
+	}
+	if fp["memorySize"] != want.MemoryGB {
+		t.Errorf("memorySize=%v want %d", fp["memorySize"], want.MemoryGB)
+	}
+	if fp["osVersion"] != want.OSBuild {
+		t.Errorf("osVersion=%v want %v", fp["osVersion"], want.OSBuild)
+	}
+	// 国际版没有 qimei 画像可用，保留真机实测的固定值。
+	gl := c.desktopFingerprint(globalAuth())
+	if gl["osVersion"] != "10.0.28000" || gl["cpuCores"] != 8 || gl["memorySize"] != 16 {
+		t.Errorf("国际版设备侧写被改动了: %v/%v/%v", gl["osVersion"], gl["cpuCores"], gl["memorySize"])
 	}
 }
 
