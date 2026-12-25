@@ -435,6 +435,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/update/install", p.installUpdate)
 	// 更新通道探测（issue #198）：分别探版本元数据与资产下载两条路。
 	p.mux.HandleFunc("POST /panel/api/update/probe", p.probeUpdate)
+	// 设备风控令牌（X-Device-Token）：状态查询与热推送（受 Bearer api_key 与跨站写闸保护）。
+	p.mux.HandleFunc("GET /panel/api/device_token", p.deviceTokenStatus)
+	p.mux.HandleFunc("POST /panel/api/device_token", p.deviceTokenUpdate)
 }
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。

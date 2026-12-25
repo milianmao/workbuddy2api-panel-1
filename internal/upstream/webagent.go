@@ -129,6 +129,8 @@ func (c *Client) webReq(ctx context.Context, a *auth.Auth, method, url string, b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	return req, nil
 }
 

@@ -373,7 +373,8 @@ type Config struct {
 		// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底；空 = 不注入。
 		// 每号 auth 文件的 device_token 键优先于本项。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile device token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
+		// DeviceTokenFile device token 文件路径兜底（宿主落盘的桌面端 token，按 mtime 热读、
+		// 5 分钟 TTL 兜底、上限 4KB；适配新版 1166–1274B 的 v3 令牌）。
 		DeviceTokenFile string `json:"device_token_file"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`

@@ -56,8 +56,9 @@ const (
 	// （app.asar 的 proxy-env2 registerOutboundHeaderProvider），对产品 endpoint
 	// 追加 X-Client-Version / X-Client-Platform / X-Client-Product，以及来自 Turing SDK
 	// 的 X-Device-Token。三个 X-Client-* 两侧都发、只有产品段按 realm 分叉，见
-	// injectClientIdentityHeaders；X-Device-Token 仍不发——取值只有客户端 Turing SDK
-	// 能产，网关没有等价来源，账号配了 device_token 时才由 injectDeviceToken 带上。
+	// injectClientIdentityHeaders；X-Device-Token 也覆盖 chat / RPC 全链路，账号或配置
+	// 有 device_token（含 device_token_file 按 mtime 热读）时由 injectDeviceToken 注入，
+	// 取不到就跳过。
 	// 抓包证据与结论见 docs/issue-257-client-identity.md。
 	defaultClientVersionCN     = "5.13.2"
 	defaultClientVersionGlobal = "5.12.5"
@@ -144,9 +145,9 @@ func (c *Client) cliVersion(a *auth.Auth) string {
 //   - 官方客户端自身的头序三族各异（node fetch / axios / 渲染器），且 Go 的
 //     net/http 落盘时按字典序写头，逐字节复刻头序不可行、也不是判别特征，故不复刻。
 //
-// X-Device-Token 不在这里补：真机确实几乎每请求都带（1038 字符），但它的取值来自
-// 客户端 Turing SDK，网关侧没有等价来源，凭空造一个反而更可疑；账号配了
-// device_token 时由 injectDeviceToken 在它自己的调用点注入（issue #257 未决项）。
+// X-Device-Token 不在这里补：取值来自客户端 Turing SDK，由 injectDeviceToken 在
+// chat / RPC(CommonHeaders) / BillingHeaders / RefreshHeaders / PresenceHeaders 等
+// 调用点统一按 auth > config > device_token_file（4KB / mtime 热读）解析注入。
 func (c *Client) injectClientIdentityHeaders(req *http.Request, a *auth.Auth) {
 	// nil 账号（匿名探测/无 realm 语义的调用）不发：没有 realm 就取不出产品段。
 	// 真机侧该头由 origin 拦截器注入、与登录态无关，但网关没有匿名出站的真实样本，
@@ -438,6 +439,7 @@ func (c *Client) CommonHeaders(req *http.Request, a *auth.Auth) {
 	// injectClientIdentityHeaders。放在这里是因为 chat / refresh / v3-config /
 	// console 各族都从 CommonHeaders 起头，一处覆盖 RPC 层全部路径。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	// X-CodeBuddy-Request：**只有 chat 带**（见 ChatHeaders）。5.9.3 真机全量扫描——
 	// 7 条 /v2/chat/completions 全带（`x-codebuddy-request: 1`），而 busy / report /
 	// refresh / v3-config / billing 等 30+ 条业务路径**一条都没有**。旧实现把它放在

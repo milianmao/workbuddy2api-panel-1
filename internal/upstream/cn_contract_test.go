@@ -103,7 +103,7 @@ var cnGoldenCases = []cnGolden{
 		// 2026-10-30 复核：CN 5.9.3 全部 26 条 /v2/report（含登录前 2 条）**都没有**
 		// X-Requested-With。国际版那 10 条带它的样本属于 UA 首段驼峰的渲染器侧另一族，
 		// 与本函数发的三段式不是同一个上报通道。
-		absent: []string{"origin", "referer", "accept-language", "x-codebuddy-request", "x-device-token", "x-requested-with"},
+		absent: []string{"origin", "referer", "accept-language", "x-codebuddy-request", "x-requested-with"},
 	},
 	{
 		// 真机 idx 307/531/380…（19 条）：轻头族，不是 chat 重头族。
