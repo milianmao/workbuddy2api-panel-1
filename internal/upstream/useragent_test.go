@@ -342,7 +342,7 @@ func TestBillingUA_WhenClientNameEmpty(t *testing.T) {
 // 签到 → Electron 全串（5.12.0 起客户端如此）；余额 → axios；显式 user_agent 仍最高优先；
 // client_name=SaaS 一个 UA 都不发。判据只有这几条，别再加路径白名单——签到族就这两条。
 const checkinUACN = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
-const checkinUAGL = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+const checkinUAGL = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
 
 func TestCheckinUASplit(t *testing.T) {
 	cn := &auth.Auth{AccessToken: "at", UID: "u-cn"}

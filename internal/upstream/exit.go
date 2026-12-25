@@ -10,27 +10,34 @@ package upstream
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
 
 // officialConnectionValue 给出该 path 上官方客户端实际发送的 Connection 值。
 //
-// 2026-10-30 双版本真机抓包（CN 5.9.3 / GL 5.9.4）：官方在每条 RPC 上都显式
-// 写了 Connection —— 除 /v3/config 是 close 外，其余全是 keep-alive。
-// HTTP/1.1 默认即复用，Go 因此从不发送这一行，但头集合少了它就是少一个字段；
-// 风控按白名单查头时，"缺一个官方必发的头"和"多一个官方不发的头"一样显眼。
+// 2026-10-30 双版本真机抓包（CN 5.9.3 / GL 5.9.4）及 2026-12-25 双版本抓包
+// （CN 5.13.2 / GL 5.13.4）：凡 HTTP/1.1 发出的请求（node fetch / axios）都显式
+// 写了 Connection —— 除 /v3/config 是 close 外，其余全是 keep-alive；HTTP/2 的那些
+// （/v1/metrics、playbook 等）没有这一行。
 //
 // 没抓到过的 path 返回空串，保持 Go 默认行为，不臆造。
 func officialConnectionValue(path string) string {
 	switch path {
 	case "/v3/config":
 		return "close"
-	// refresh 的 keep-alive 有真机原文：testdata/official_gl_refresh_head.txt 末两行是
-	// `Host` + `Connection: keep-alive`（GL 5.9.4）。这条路径漏发这个头，是因为它
-	// 2026-10-30 那批抓包里没有样本——现在有夹具了，就不该再留在「没抓到过」里。
-	case "/v2/plugin/auth/token/refresh",
-		"/v2/chat/completions", "/v2/chat/busy", "/v2/report":
+	case "/v2/chat/completions", "/v2/chat/busy", "/v2/report",
+		"/v2/plugin/auth/token/refresh",
+		"/billing/meter/get-user-resource-summary",
+		"/billing/meter/get-user-resource-paid-packages",
+		"/billing/meter/get-user-resource-free-packages",
+		"/v2/billing/meter/checkin-activity-status",
+		"/portal/operation-platform/market/expert/list":
+		return "keep-alive"
+	}
+	// 会话列表走同一条 node fetch 通道，抓包里全为 keep-alive。
+	if strings.HasPrefix(path, "/console/as/conversations/") {
 		return "keep-alive"
 	}
 	return ""

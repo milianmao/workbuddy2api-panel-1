@@ -48,40 +48,46 @@ type cnGolden struct {
 
 var cnGoldenCases = []cnGolden{
 	{
-		// 真机 idx 438（另 6 条 /v2/chat/completions 同构）。
+		// 2026-12-25 CN 5.13.2 真机抓包（main + auxiliary 两条 /v2/chat/completions 同构）。
+		// 5.13.x chat 不再发 acp-connection-id / x-codebuddy-request / x-requested-with；
+		// 新增 x-agent-core（恒 agent-cli）、x-feature-module（main=local-task，aux 空串）、
+		// x-auth-method（bearer）、x-userinfo（base64{uin,token_source:bearer}）。
 		path: "/v2/chat/completions",
 		headers: []string{
-			"accept", "authorization", "acp-connection-id", "b3", "baggage",
+			"accept", "authorization", "b3", "baggage",
 			"content-type", "traceparent", "user-agent",
 			"x-agent-intent", "x-agent-purpose", "x-agent-runtime", "x-agent-type",
 			"x-agent-core", "x-feature-module",
+			"x-auth-method", "x-userinfo",
 			"x-b3-parentspanid", "x-b3-sampled", "x-b3-spanid", "x-b3-traceid",
-			"x-codebuddy-request", "x-conversation-id", "x-conversation-message-id",
+			"x-conversation-id", "x-conversation-message-id",
 			"x-conversation-request-id", "x-domain", "x-ide-name", "x-ide-type",
 			"x-ide-version", "x-private-data", "x-product", "x-request-id",
-			"x-requested-with", "x-root-request-id", "x-trace-id", "x-user-id",
+			"x-root-request-id", "x-trace-id", "x-user-id",
 			"x-stainless-arch", "x-stainless-lang", "x-stainless-os",
 			"x-stainless-package-version", "x-stainless-retry-count",
 			"x-stainless-runtime", "x-stainless-runtime-version",
 			"x-client-version", "x-client-platform", "x-client-product",
 		},
 		values: map[string]string{
-			"accept":              "application/json",
-			"x-client-version":    "5.13.2",
-			"x-client-platform":   "windows",
-			"x-client-product":    "WorkBuddy",
-			"x-private-data":      "false", // 真机 false（模型优化开），不是 true
-			"x-agent-runtime":     "local-agent",
-			"x-agent-type":        "main",
-			"x-agent-core":        "agent-cli",
-			"x-feature-module":    "", // prepareContext 的 `eh ?? ""`：桌面端恒空值且照发
-			"x-codebuddy-request": "1",
-			"x-ide-version":       "5.13.2",
-			"x-product":           "SaaS",
-			"user-agent":          "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
+			"accept":            "application/json",
+			"x-client-version":  "5.13.2",
+			"x-client-platform": "windows",
+			"x-client-product":  "WorkBuddy",
+			"x-private-data":    "false", // 真机 false（模型优化开），不是 true
+			"x-agent-runtime":   "local-agent",
+			"x-agent-type":      "main",
+			"x-agent-core":      "agent-cli",
+			"x-feature-module":  "local-task",
+			"x-auth-method":     "bearer",
+			"x-ide-version":     "5.13.2",
+			"x-product":         "SaaS",
+			"user-agent":        "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
 		},
-		// 客户端 chat 从不上浏览器语义头（node fetch，无同源概念）。
-		absent: []string{"origin", "referer", "accept-language", "x-machine-id", "x-session-id"},
+		// 客户端 chat 从不上浏览器语义头（node fetch，无同源概念）；
+		// 5.13.x 起 chat 也不再带 acp-connection-id / x-codebuddy-request / x-requested-with。
+		absent: []string{"origin", "referer", "accept-language", "x-machine-id", "x-session-id",
+			"acp-connection-id", "x-codebuddy-request", "x-requested-with"},
 	},
 	{
 		// 真机 idx 443。走 chat 域，UA 三段式（不是 billing 的 axios）。
@@ -172,6 +178,7 @@ var cnGoldenCases = []cnGolden{
 	},
 	{
 		// 2026-12-16 CN 5.13.1 动态抓包：/v3/config 改为三段 RPC UA 并带 X-Requested-With
+// （版本段现跟 5.13.2，形态未变）
 		// （旧 5.9.3/5.12 样本是两段式且无 XRW）。
 		path: "/v3/config",
 		headers: []string{
@@ -316,9 +323,6 @@ func TestCNIDShapes(t *testing.T) {
 
 	if got := req.Header.Get("X-Conversation-ID"); !uuidV7Re.MatchString(got) {
 		t.Errorf("零值 X-Conversation-ID=%q 不是 UUIDv7（真机 01a1815d-dacf-75f1-…）", got)
-	}
-	if got := req.Header.Get("acp-connection-id"); !uuidV7Re.MatchString(got) {
-		t.Errorf("零值 acp-connection-id=%q 不是 UUIDv7", got)
 	}
 	if got := req.Header.Get("X-Request-ID"); !hex32.MatchString(got) {
 		t.Errorf("X-Request-ID=%q 不是 32 hex", got)

@@ -401,8 +401,8 @@ func (c *Client) ReportChatActivityModel(a *auth.Auth, conversationID, requestID
 		req.Header.Set("X-User-Id", a.UID)
 	}
 	req.Header.Set("X-Domain", c.chatHost(a))
-	// 设备风控头：5.13.x 真机 /v2/report 同样携带 X-Device-Token。账号/配置有
-	// device_token 时注入，取不到则跳过。
+	// 设备风控头：2026-12-25 双版本真机抓包 /v2/report 11/11（CN 5.13.2）、10/10
+	// （GL 5.13.4）均带 X-Device-Token。账号/配置里没有 device_token 时不发。
 	c.injectDeviceToken(req, a)
 	// X-Client-*：5.11.3 这条族 7/7 全带，按 realm 隔离注入。
 	c.injectClientIdentityHeaders(req, a)

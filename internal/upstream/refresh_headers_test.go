@@ -77,23 +77,32 @@ func TestRefreshHeadersNoTraceHeaders(t *testing.T) {
 	}
 }
 
-// TestChatHeadersAgentCoreAndFeatureModule chat 恒带 X-Agent-Core: agent-cli 与
-// X-Feature-Module（桌面端恒空值，但 setHeaderCaseInsensitive 是先删后赋 ⇒ 照发）。
+// TestChatHeadersAgentCoreAndFeatureModule chat 恒带 X-Agent-Core: agent-cli，
+// X-Feature-Module 按场景分档：main 为 "local-task"，auxiliary 恒为空串但键仍上线。
 func TestChatHeadersAgentCoreAndFeatureModule(t *testing.T) {
 	c := New()
+
 	req := httptest.NewRequest("POST", "https://www.workbuddy.cn/v2/chat/completions", nil)
 	c.ChatHeaders(req, &auth.Auth{UID: "u1", AccessToken: "at"}, "", ChatMeta{})
-
 	if got := req.Header.Get("X-Agent-Core"); got != "agent-cli" {
-		t.Errorf("X-Agent-Core=%q want agent-cli", got)
+		t.Errorf("main X-Agent-Core=%q want agent-cli", got)
+	}
+	if got := req.Header.Get("X-Feature-Module"); got != "local-task" {
+		t.Errorf("main X-Feature-Module=%q want local-task", got)
+	}
+
+	aux := httptest.NewRequest("POST", "https://www.workbuddy.cn/v2/chat/completions", nil)
+	c.ChatHeaders(aux, &auth.Auth{UID: "u1", AccessToken: "at"}, "", ChatMeta{AgentType: AgentTypeAuxiliary})
+	if got := aux.Header.Get("X-Agent-Core"); got != "agent-cli" {
+		t.Errorf("aux X-Agent-Core=%q want agent-cli", got)
 	}
 	// 空值头：Get() 对「缺失」和「空串」同形，必须查键存在性。
-	vals, ok := req.Header["X-Feature-Module"]
+	vals, ok := aux.Header["X-Feature-Module"]
 	if !ok {
-		t.Fatal("X-Feature-Module 缺失（官方 prepareContext 无条件写，空串也上线）")
+		t.Fatal("aux X-Feature-Module 缺失（官方 prepareContext 无条件写，空串也上线）")
 	}
 	if len(vals) != 1 || vals[0] != "" {
-		t.Errorf("X-Feature-Module=%q want 单个空值", vals)
+		t.Errorf("aux X-Feature-Module=%q want 单个空值", vals)
 	}
 }
 
