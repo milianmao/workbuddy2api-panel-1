@@ -319,6 +319,63 @@ func TestDesktopFingerprintOmitsUnmintedQimei(t *testing.T) {
 	}
 }
 
+// TestMachineIDIsDashedUUID machineId 必须是带横线的 v4 UUID，一号一机、跨调用恒定。
+//
+// 桌面端 machine-uuid.js 的 winUuid() 取 OS MachineGuid（`reg query
+// HKLM\SOFTWARE\Microsoft\Cryptography /v MachineGuid`，正则原样取回），是
+// 8-4-4-4-12 的 UUID —— 旧实现发的 sha256 前缀是 36 位**无横线**十六进制，形状一眼假。
+func TestMachineIDIsDashedUUID(t *testing.T) {
+	c := &Client{}
+	seen := map[string]string{}
+	for _, uid := range []string{"u-1", "u-2", "u-3"} {
+		a := &auth.Auth{UID: uid, AccessToken: "at"}
+		got := c.desktopFingerprint(a)["machineId"].(string)
+		if !uuidV4Shape.MatchString(got) {
+			t.Errorf("uid %s: machineId=%q 不是 8-4-4-4-12 的 v4 UUID", uid, got)
+		}
+		// 一号一机：不同账号不能共用一台机器。
+		if prev, dup := seen[got]; dup {
+			t.Errorf("uid %s 与 %s 共用 machineId %s", uid, prev, got)
+		}
+		seen[got] = uid
+		// 同号恒定：跨调用、跨 realm 都不能漂移（MachineGuid 装完系统就不变）。
+		if again := c.desktopFingerprint(a)["machineId"]; again != got {
+			t.Errorf("uid %s: machineId 非幂等: %v vs %v", uid, got, again)
+		}
+	}
+	// 国际版同样是一枚 UUID（它不依赖 qimei）。
+	if got := c.desktopFingerprint(globalAuth())["machineId"].(string); !uuidV4Shape.MatchString(got) {
+		t.Errorf("global machineId=%q 不是 v4 UUID", got)
+	}
+	// 空 uid 不编值。
+	if got := machineIDFor(&auth.Auth{}); got != "" {
+		t.Errorf("空 uid 的 machineId=%q want 空串", got)
+	}
+}
+
+// TestSessionIDIsPerProcess sessionId 必须**每次启动一枚**随机 v4 UUID。
+//
+// WorkbuddyClientInfoProvider 构造时 `this.fallbackSessionId = randomUUID()`，
+// initClientInfo 与 buildFallbackClientInfo 都取它 —— 不随账号变，也不跨重启保持。
+// 旧实现按 uid 派生恒定值，等于把「每次启动都换」的字段钉死，跨重启不变反成了指纹。
+func TestSessionIDIsPerProcess(t *testing.T) {
+	c := &Client{}
+	first := c.desktopFingerprint(&auth.Auth{UID: "u-1", AccessToken: "at"})["sessionId"].(string)
+	if !uuidV4Shape.MatchString(first) {
+		t.Errorf("sessionId=%q 不是 v4 UUID", first)
+	}
+	// 同一进程内恒定（一次启动一枚），且不随账号变。
+	for _, uid := range []string{"u-1", "u-2", "u-3"} {
+		if got := c.desktopFingerprint(&auth.Auth{UID: uid, AccessToken: "at"})["sessionId"]; got != first {
+			t.Errorf("uid %s: sessionId=%v want 进程级恒定值 %s", uid, got, first)
+		}
+	}
+	// 与 machineId 必须是两个不同的值（真机上它们不同源）。
+	if first == c.desktopFingerprint(&auth.Auth{UID: "u-1", AccessToken: "at"})["machineId"] {
+		t.Error("sessionId 与 machineId 撞成同一个值")
+	}
+}
+
 // TestDesktopFingerprintDeviceProfileMatchesQimei 国内版的设备侧写必须与 qimei 签发
 // 画像同源：qimei 说 i7-9700、上报说 i5-11320H 这种自相矛盾比缺字段更好认。
 func TestDesktopFingerprintDeviceProfileMatchesQimei(t *testing.T) {

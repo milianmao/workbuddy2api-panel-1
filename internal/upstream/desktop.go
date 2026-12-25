@@ -23,8 +23,7 @@ package upstream
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,6 +32,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -113,11 +113,43 @@ func (c *Client) desktopHost(a *auth.Auth) string {
 	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://"), "/")
 }
 
-// deriveID 由 uid 稳定派生一个 36 位 hex 设备标识（machineId/qimei36 复用），
-// 幂等：同一账号每次生成相同值，模拟固定设备。
-func deriveID(a *auth.Auth, salt string) string {
-	sum := sha256.Sum256([]byte(salt + ":" + a.UID))
-	return hex.EncodeToString(sum[:18]) // 36 hex chars
+// uuidV4Shape 桌面端 deviceId / machineId 的形状：8-4-4-4-12 带横线、小写、v4
+// （version 位 4、variant 位 8/9/a/b）。真机 MachineGuid 实测即此形状。
+var uuidV4Shape = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// sessionID 进程级会话 id：**每次启动一枚**随机 v4 UUID。
+//
+// 桌面端 WorkbuddyClientInfoProvider 构造时 `this.fallbackSessionId = randomUUID()`，
+// initClientInfo 与 buildFallbackClientInfo 都取它 —— 一次启动一枚，不随账号变、
+// 也不跨重启保持。旧实现按 uid 派生一个恒定值，等于把「每次启动都换」的字段钉死，
+// 跨重启不变反而成了指纹。
+//
+// 一个面板进程服务多个账号时共用这一枚，与真机「一次启动一个 sessionId」同构。
+var sessionID = sync.OnceValue(func() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "" // 熵源不可用：调用方省略该键，不编一个
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+})
+
+// machineIDFor 该账号的机器 UUID（8-4-4-4-12 带横线、小写、v4 形状）。
+//
+// 桌面端 machine-uuid.js 的 winUuid()：`reg query HKLM\SOFTWARE\Microsoft\Cryptography
+// /v MachineGuid`，正则 `\w{8}-\w{4}-\w{4}-\w{4}-\w{12}` 原样取回；取不到退
+// `wmic csproduct get UUID`，再取不到退 randomUUID()。进程内记忆化 —— 是**带横线的
+// UUID**，不是 36 位无横线十六进制。旧实现发的是 sha256 派生的 36 hex，形状一眼假。
+//
+// 取值与 qimei 签发画像同源（qimei.ProfileFor(uid).MachineID）：一号一机、长期不变，
+// 与 MachineGuid「装系统时生成一次、之后恒定」的语义一致。国际版同样适用 —— 它只是
+// 一枚 UUID，不依赖 qimei。
+func machineIDFor(a *auth.Auth) string {
+	if a == nil || a.UID == "" {
+		return ""
+	}
+	return qimei.ProfileFor(a.UID).MachineID
 }
 
 // DesktopEvent 桌面端事件：业务字段任意（map），公共指纹由 ReportDesktopEvent 注入。
@@ -148,8 +180,6 @@ func (c *Client) desktopFingerprint(a *auth.Auth) map[string]any {
 		"ideName":      "WorkBuddy",
 		"ideType":      "WorkBuddy",
 		"ideVersion":   ver,
-		"machineId":    deriveID(a, "machine"),
-		"sessionId":    deriveID(a, "session"),
 		"extName":      "workbuddy-desktop",
 		"extVersion":   ver,
 		"os":           "win32",
@@ -162,6 +192,14 @@ func (c *Client) desktopFingerprint(a *auth.Auth) map[string]any {
 		"memorySize": memorySize,
 		"timestamp":  now,
 		"presentAt":  now,
+	}
+	// machineId / sessionId：取不到就**省略这个键**，不发空串 —— 空串同样是一个
+	// 真机不会产生的值（同 qimei36 的处理）。
+	if mid := machineIDFor(a); mid != "" {
+		fp["machineId"] = mid
+	}
+	if sid := sessionID(); sid != "" {
+		fp["sessionId"] = sid
 	}
 	// qimei36：腾讯设备标识（36 位小写十六进制）。2026-10-20 双版本抓包实测——
 	// 国内版每个 report 事件都带，国际版**一条都不带**（CN 28 键 vs GL 27 键，
@@ -404,8 +442,12 @@ func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, ele
 		"eventCode": eventCode, "timestamp": time.Now().UnixMilli(), "reportDelay": 0,
 		"pageURL": pageURL, "elementId": elementID, "elementName": elementName,
 		"os": "Win32", "arch": "", "osVersion": "10.0", "userAgent": ua,
-		"machineId": deriveID(a, "webmachine"), "userId": a.UID,
+		"userId": a.UID,
 		"userNickname": a.Nickname, "enterpriseId": a.EnterpriseID,
+	}
+	// 与桌面事件同口径：取不到 machineId 就省略这个键，不发空串。
+	if mid := machineIDFor(a); mid != "" {
+		ev["machineId"] = mid
 	}
 	raw, err := json.Marshal([]map[string]any{ev})
 	if err != nil {

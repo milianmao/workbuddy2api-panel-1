@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -40,6 +41,11 @@ const (
 var (
 	innerKey = mustHex("FF802003F67F55BE8B535A97B01B459D")
 	innerIV  = mustHex("B8221969C27A8019D533B139ADE71BCC")
+
+	// machineUUIDRe 上报口径 machineId 的形状：8-4-4-4-12 带横线、小写、v4。
+	// 桌面端 machine-uuid.js 用 `\w{8}-\w{4}-\w{4}-\w{4}-\w{12}` 从 reg query 输出里
+	// 捞值，真机 MachineGuid 实测为 v4（version 位 4、variant 位 9）。
+	machineUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 	// snowflakeRSA 2048 位公钥，只用来加密 key||iv 这 32 字节对称材料。
 	snowflakeRSA = rsaKey{
@@ -75,9 +81,10 @@ func mustBig(s string) *big.Int {
 // Profile 一台虚拟设备的画像。**按 uid 确定性派生**（见 ProfileFor）：
 // 同一账号永远是同一台机器，签发失败重试、进程重启、缓存丢失都不会让设备漂移。
 //
-// 画像同时喂给两处：snowflake 签发报文，以及 /v2/report 的 osVersion / cpuModel /
-// cpuCores / memorySize。两处同源是有意的 —— 设备侧写互相矛盾（qimei 说 i7-9700、
-// 上报说 i5-11320H）是比缺字段更好认的破绽。
+// 画像同时喂给三处：snowflake 签发报文、/v2/report 的 osVersion / cpuModel /
+// cpuCores / memorySize、以及 /v2/report 的 machineId。三处同源是有意的 —— 设备侧写
+// 互相矛盾（qimei 说 i7-9700、上报说 i5-11320H、machineId 又是另一台机器的）是比
+// 缺字段更好认的破绽。
 type Profile struct {
 	MAC       string // 12 位小写十六进制
 	NICName   string
@@ -89,7 +96,11 @@ type Profile struct {
 	OSBuild   string // 上报口径：「10.0.26100」
 	DiskBrand string
 	Serial    string // 32 位十六进制
-	GUID      string // 32 位大写十六进制
+	GUID      string // 32 位大写十六进制，snowflake field 8/32
+	// MachineID 上报口径的机器 UUID（8-4-4-4-12 带横线，小写，v4 形状）。
+	// 桌面端取的是 OS 的 MachineGuid（machine-uuid.js 的 winUuid），与 snowflake
+	// 的 GUID 是两个不同的值 —— 真机上它们不相等，这里 likewise 不复用 GUID。
+	MachineID string
 }
 
 // 网卡 OUI 与适配器名成对出现，避免「Intel 的 MAC 配 Realtek 的网卡名」这种自相矛盾。
@@ -171,7 +182,24 @@ func ProfileFor(uid string) Profile {
 		DiskBrand: disk,
 		Serial:    hex.EncodeToString(sum[16:32]),
 		GUID:      strings.ToUpper(hex.EncodeToString(guidSum[:16])),
+		MachineID: machineUUIDFor(uid),
 	}
+}
+
+// machineUUIDFor 由 uid 派生一枚 **v4 形状** 的机器 UUID（8-4-4-4-12，小写）。
+//
+// 为什么不是随机：随机的话同一账号每次重启换一台机器，比 hash 更像脚本。派生保证
+// 「一号一机、长期不变」，与 MachineGuid 的语义（装系统时生成一次，之后恒定）一致。
+//
+// 为什么必须是 v4 形状：真机 MachineGuid 是 v4（version nibble 4、variant 8/9/a/b），
+// 指纹库按这个形状统计分布；随手 hex 出来的 36 位串连版本位都不对，一眼假。
+func machineUUIDFor(uid string) string {
+	sum := sha256.Sum256([]byte("machine-uuid:" + uid))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // buildPB 拼设备档案 protobuf。rand8 是 field 2 的随机后缀（16 位十六进制），

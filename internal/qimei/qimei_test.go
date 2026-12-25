@@ -250,15 +250,28 @@ func TestProfileForStable(t *testing.T) {
 	if len(p1.Serial) != 32 || len(p1.GUID) != 32 {
 		t.Errorf("Serial/GUID 长度不对: %d/%d", len(p1.Serial), len(p1.GUID))
 	}
+	// MachineID 必须是带横线的 v4 UUID（真机 MachineGuid 的形状），且与 snowflake
+	// 的 GUID 是两个不同的值 —— 真机上它们不相等，复用同一个反而是破绽。
+	if !machineUUIDRe.MatchString(p1.MachineID) {
+		t.Errorf("MachineID %q 不是 8-4-4-4-12 的 v4 UUID 形状", p1.MachineID)
+	}
+	if strings.ReplaceAll(p1.MachineID, "-", "") == strings.ToLower(p1.GUID) {
+		t.Errorf("MachineID 与 snowflake GUID 撞成同一个值: %s", p1.MachineID)
+	}
 
 	// 不同 uid 必须给出不同设备（否则两个号共用一台机器，比 hash 更显眼）。
 	seen := map[string]string{}
+	seenMachine := map[string]string{}
 	for _, u := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		p := ProfileFor(u)
 		if prev, dup := seen[p.MAC]; dup {
 			t.Errorf("uid %s 与 %s 撞到同一 MAC %s", u, prev, p.MAC)
 		}
 		seen[p.MAC] = u
+		if prev, dup := seenMachine[p.MachineID]; dup {
+			t.Errorf("uid %s 与 %s 撞到同一 MachineID %s", u, prev, p.MachineID)
+		}
+		seenMachine[p.MachineID] = u
 	}
 }
 
