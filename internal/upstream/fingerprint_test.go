@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 )
 
 func globalAuth() *auth.Auth {
@@ -26,13 +27,13 @@ func globalAuth() *auth.Auth {
 //
 // 2026-12-16 国内 5.13.1 动态抓包：真机 /v3/config 改为三段式 RPC UA
 // （并带 X-Requested-With），不再是旧的两段式。
-const v3ProbeUACNForTest = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
+const v3ProbeUACNForTest = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
 
 // TestUARealmBrand 首段恒驼峰 WorkBuddy，只有第二段品牌随 realm 变。
 //
 // 2026-10-30 双版本真机抓包（chat 链 /v2/chat/completions）：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	global 5.12.5 → WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // 关键：首段永远是驼峰 `WorkBuddy`——官方 chat 走 OpenAI SDK 的 buildUserAgent，
@@ -42,7 +43,7 @@ func TestUARealmBrand(t *testing.T) {
 	c := New()
 
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
-	if got, want := c.userAgent(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.userAgent(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN UA=%q want %q", got, want)
 	}
 	if got, want := c.userAgent(globalAuth()), "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
@@ -60,7 +61,7 @@ func TestUARealmBrand(t *testing.T) {
 //
 // 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 均为三段 RPC UA：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	global 5.12.5 → workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // 更早的 `CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0` /
@@ -69,14 +70,14 @@ func TestV3ProbeUAOfficial(t *testing.T) {
 	c := New()
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
 
-	if got, want := c.v3ProbeUA(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.v3ProbeUA(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN v3ProbeUA=%q want %q", got, want)
 	}
 	if got, want := c.v3ProbeUA(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global v3ProbeUA=%q want %q", got, want)
 	}
 	// 第二路与主路同串（真机只有这一种形态；双路只为沿用 global 的并集调用链）。
-	if got, want := c.v3ProbeUALite(cn), "WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.v3ProbeUALite(cn), "WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN v3ProbeUALite=%q want %q", got, want)
 	}
 	// 任何一路都不许再出现 CodeBuddy 字面量。
@@ -241,12 +242,21 @@ func TestDesktopReportDomainIsHost(t *testing.T) {
 //
 // 2026-10-20 双版本真机抓包（同一台机器）：
 //
-//	CN     ideVersion 5.13.1 commit 61cd03a9… releaseDate 1796898248490，**带** qimei36
+//	CN     ideVersion 5.13.2 commit 396a5079… releaseDate 1797426483995，**带** qimei36
 //	global ideVersion 5.8.4 commit 73952edb48da… releaseDate 1792063084107，**无** qimei36
 //
 // 键数差集恰好只有 qimei36（CN 28 键 / GL 27 键）。此前不分档、恒用 GL 的三元组，
 // 等于给每个国内号都盖了国际版的包指纹；给 GL 补 qimei36 则是无中生有。
 func TestDesktopReportFingerprintPerRealm(t *testing.T) {
+	// 钉一枚真签发形状的 qimei36（尾部 10001 / pos31=1 / pos34-35=16），验证注入的是
+	// 缓存里的值而不是 uid 哈希。
+	const seeded = "3bcb619b2f13fa2853d527d8300016b1ac19"
+	store := qimei.NewStore(t.TempDir())
+	if err := store.Seed("u-c", seeded); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	c := &Client{Qimei: store}
+
 	cases := []struct {
 		name    string
 		auth    *auth.Auth
@@ -256,13 +266,13 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 		qimei   bool
 	}{
 		{"CN", &auth.Auth{UID: "u-c", AccessToken: "at", Nickname: "cn"},
-			"5.13.1", "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b", 1796898248490, true},
+			"5.13.2", "396a5079cb16c7d9d49ab5d5883f41eebff8c92c", 1797426483995, true},
 		{"global", globalAuth(),
 			"5.12.5", "fa32a818e8923b79bf4e17240ef9391f9ed128cb", 1797266420316, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fp := desktopFingerprint(tc.auth)
+			fp := c.desktopFingerprint(tc.auth)
 			if fp["ideVersion"] != tc.ver || fp["extVersion"] != tc.ver {
 				t.Errorf("ideVersion/extVersion=%v/%v want %s", fp["ideVersion"], fp["extVersion"], tc.ver)
 			}
@@ -277,12 +287,11 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 				t.Fatalf("qimei36 存在性=%v want %v（CN 有 / global 无）", has, tc.qimei)
 			}
 			if tc.qimei {
-				s, _ := got.(string)
-				if len(s) != 36 {
-					t.Errorf("qimei36=%q 长度=%d want 36 hex", s, len(s))
+				if got != seeded {
+					t.Errorf("qimei36=%v want %s（缓存值，不是 uid 哈希）", got, seeded)
 				}
 				// 同号幂等：设备标识跨调用必须恒同值。
-				if again := desktopFingerprint(tc.auth)["qimei36"]; again != got {
+				if again := c.desktopFingerprint(tc.auth)["qimei36"]; again != got {
 					t.Errorf("qimei36 非幂等: %v vs %v", got, again)
 				}
 			}
@@ -290,10 +299,114 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 	}
 }
 
+// TestDesktopFingerprintOmitsUnmintedQimei 缓存里没有值时必须**省略** qimei36 键，
+// 而不是回退到 uid 哈希 —— 编一个假值比缺一个键更显眼（桌面端 SDK 失败时就是省略）。
+func TestDesktopFingerprintOmitsUnmintedQimei(t *testing.T) {
+	cn := &auth.Auth{UID: "u-fresh", AccessToken: "at", Nickname: "cn"}
+
+	// nil store（裸 Client / 显式关闭）同样省略。
+	if _, has := (&Client{}).desktopFingerprint(cn)["qimei36"]; has {
+		t.Error("未挂载 Qimei 时不应注入 qimei36")
+	}
+	// 缓存未命中：Get 立刻返回空（签发在后台），本次上报省略该键。
+	c := &Client{Qimei: qimei.NewStore(t.TempDir())}
+	if _, has := c.desktopFingerprint(cn)["qimei36"]; has {
+		t.Error("缓存未命中时不应注入 qimei36")
+	}
+	// 国际版一律不带。
+	if _, has := c.desktopFingerprint(globalAuth())["qimei36"]; has {
+		t.Error("国际版不应注入 qimei36")
+	}
+}
+
+// TestMachineIDIsDashedUUID machineId 必须是带横线的 v4 UUID，一号一机、跨调用恒定。
+//
+// 桌面端 machine-uuid.js 的 winUuid() 取 OS MachineGuid（`reg query
+// HKLM\SOFTWARE\Microsoft\Cryptography /v MachineGuid`，正则原样取回），是
+// 8-4-4-4-12 的 UUID —— 旧实现发的 sha256 前缀是 36 位**无横线**十六进制，形状一眼假。
+func TestMachineIDIsDashedUUID(t *testing.T) {
+	c := &Client{}
+	seen := map[string]string{}
+	for _, uid := range []string{"u-1", "u-2", "u-3"} {
+		a := &auth.Auth{UID: uid, AccessToken: "at"}
+		got := c.desktopFingerprint(a)["machineId"].(string)
+		if !uuidV4Shape.MatchString(got) {
+			t.Errorf("uid %s: machineId=%q 不是 8-4-4-4-12 的 v4 UUID", uid, got)
+		}
+		// 一号一机：不同账号不能共用一台机器。
+		if prev, dup := seen[got]; dup {
+			t.Errorf("uid %s 与 %s 共用 machineId %s", uid, prev, got)
+		}
+		seen[got] = uid
+		// 同号恒定：跨调用、跨 realm 都不能漂移（MachineGuid 装完系统就不变）。
+		if again := c.desktopFingerprint(a)["machineId"]; again != got {
+			t.Errorf("uid %s: machineId 非幂等: %v vs %v", uid, got, again)
+		}
+	}
+	// 国际版同样是一枚 UUID（它不依赖 qimei）。
+	if got := c.desktopFingerprint(globalAuth())["machineId"].(string); !uuidV4Shape.MatchString(got) {
+		t.Errorf("global machineId=%q 不是 v4 UUID", got)
+	}
+	// 空 uid 不编值。
+	if got := machineIDFor(&auth.Auth{}); got != "" {
+		t.Errorf("空 uid 的 machineId=%q want 空串", got)
+	}
+}
+
+// TestSessionIDIsPerProcess sessionId 必须**每次启动一枚**随机 v4 UUID。
+//
+// WorkbuddyClientInfoProvider 构造时 `this.fallbackSessionId = randomUUID()`，
+// initClientInfo 与 buildFallbackClientInfo 都取它 —— 不随账号变，也不跨重启保持。
+// 旧实现按 uid 派生恒定值，等于把「每次启动都换」的字段钉死，跨重启不变反成了指纹。
+func TestSessionIDIsPerProcess(t *testing.T) {
+	c := &Client{}
+	first := c.desktopFingerprint(&auth.Auth{UID: "u-1", AccessToken: "at"})["sessionId"].(string)
+	if !uuidV4Shape.MatchString(first) {
+		t.Errorf("sessionId=%q 不是 v4 UUID", first)
+	}
+	// 同一进程内恒定（一次启动一枚），且不随账号变。
+	for _, uid := range []string{"u-1", "u-2", "u-3"} {
+		if got := c.desktopFingerprint(&auth.Auth{UID: uid, AccessToken: "at"})["sessionId"]; got != first {
+			t.Errorf("uid %s: sessionId=%v want 进程级恒定值 %s", uid, got, first)
+		}
+	}
+	// 与 machineId 必须是两个不同的值（真机上它们不同源）。
+	if first == c.desktopFingerprint(&auth.Auth{UID: "u-1", AccessToken: "at"})["machineId"] {
+		t.Error("sessionId 与 machineId 撞成同一个值")
+	}
+}
+
+// TestDesktopFingerprintDeviceProfileMatchesQimei 国内版的设备侧写必须与 qimei 签发
+// 画像同源：qimei 说 i7-9700、上报说 i5-11320H 这种自相矛盾比缺字段更好认。
+func TestDesktopFingerprintDeviceProfileMatchesQimei(t *testing.T) {
+	cn := &auth.Auth{UID: "u-prof", AccessToken: "at"}
+	c := &Client{Qimei: qimei.NewStore(t.TempDir())}
+	fp := c.desktopFingerprint(cn)
+	want := qimei.ProfileFor("u-prof")
+
+	if fp["cpuModel"] != want.CPU {
+		t.Errorf("cpuModel=%v want %v", fp["cpuModel"], want.CPU)
+	}
+	if fp["cpuCores"] != want.Cores {
+		t.Errorf("cpuCores=%v want %d", fp["cpuCores"], want.Cores)
+	}
+	if fp["memorySize"] != want.MemoryGB {
+		t.Errorf("memorySize=%v want %d", fp["memorySize"], want.MemoryGB)
+	}
+	if fp["osVersion"] != want.OSBuild {
+		t.Errorf("osVersion=%v want %v", fp["osVersion"], want.OSBuild)
+	}
+	// 国际版没有 qimei 画像可用，保留真机实测的固定值。
+	gl := c.desktopFingerprint(globalAuth())
+	if gl["osVersion"] != "10.0.28000" || gl["cpuCores"] != 8 || gl["memorySize"] != 16 {
+		t.Errorf("国际版设备侧写被改动了: %v/%v/%v", gl["osVersion"], gl["cpuCores"], gl["memorySize"])
+	}
+}
+
 // TestDesktopUAPerRealm 桌面端 UA 的品牌段与客户端版本都跟着 realm 走。
 func TestDesktopUAPerRealm(t *testing.T) {
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
-	if got, want := desktopUAFor(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := desktopUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN desktop UA=%q want %q", got, want)
 	}
 	if got, want := desktopUAFor(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
@@ -303,7 +416,7 @@ func TestDesktopUAPerRealm(t *testing.T) {
 	if got, want := (&Client{}).rpcUAFor(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global rpc UA=%q want %q", got, want)
 	}
-	if got, want := (&Client{}).rpcUAFor(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := (&Client{}).rpcUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN rpc UA=%q want %q（CN 下与 chat 同值）", got, want)
 	}
 }

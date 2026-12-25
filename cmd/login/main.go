@@ -5,7 +5,7 @@
 //	login [--realm=cn|global] url   → POST /v2/plugin/auth/state?platform=<站点 Platform> 拿 state+authUrl，
 //	                                  state 落 /tmp/wb2api-login-state.json，stdout 打印授权 URL
 //	login [--realm=cn|global] poll  → 读 state，GET /v2/plugin/auth/token?state= 一次，
-//	                                  成功再 GET /v2/plugin/login/account?state= 拿 uid/nickname，
+//	                                  成功再 GET /v2/plugin/account 拿 uid/nickname，
 //	                                  stdout 打印完整 token+account JSON（含 realm 键）
 //
 // --realm 默认 cn。按 realm 切换上游端点与 Origin/Referer：
@@ -276,7 +276,7 @@ func validateRealmMatch(stateRealm, cliRealm string) error {
 // out 接 stdout；statePath 为落盘路径（可注入临时文件便于测试）。
 func runURL(site loginsite.Site, statePath string, client *http.Client, out io.Writer) {
 	stateURL, _, _, _ := site.Endpoints()
-	// auth/state 真机带 x-device-token（取到才发）+ x-custom-channel-id + 四个 x-no-*。
+	// auth/state 真机带 x-device-token（取到才发）+ x-custom-channel-id + 五个 x-no-*。
 	headers := withExtra(commonHeaders(site), site.HeadersForState(loginDeviceToken()))
 	data, _, err := doJSON(client, http.MethodPost, stateURL, headers, bytes.NewReader([]byte("{}")))
 	if err != nil {
@@ -320,7 +320,7 @@ func loginDeviceToken() string {
 }
 
 // runPoll 执行 poll 子命令：读 state 文件（realm/site 校验），向站点 token 端点
-// GET 一次，成功再 GET login/account（带 Bearer），stdout 打印完整 token+account JSON。
+// GET 一次，成功再 GET /v2/plugin/account（带 Bearer），stdout 打印完整 token+account JSON。
 //
 // 官方码表语义：11217（RetryFetchToken）/ 12151（RetryFetchAccount）是 pending，
 // 12005/11212/11216 是终态许可错误——后者必须直接报错退出，否则 login.sh 的
@@ -341,7 +341,7 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 	if ls.Site != "" && ls.Site != site.ID {
 		fatal("site mismatch: state file site=%q, command site=%q（url 与 poll 需同一站点）", ls.Site, site.ID)
 	}
-	// auth/token 真机是唯一不带 x-domain 的端点（只有公共头 + 四个 x-no-*）。
+	// auth/token 真机是唯一不带 x-domain 的端点（只有公共头 + 五个 x-no-*）。
 	tokenH := withExtra(commonHeaders(site), site.HeadersForToken())
 	// handlePollLogin (oauth.go:108-162)：auth/token 是权威登录状态端点，
 	// pending 时业务码 11217，完成时 code=0 + token bundle
@@ -373,16 +373,17 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
 		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
 	}
-	// login/account 拿 uid/nickname（带 Bearer）。12151 是「token 已发、账号信息还在
+	// /v2/plugin/account 拿 uid/nickname（带 Bearer，**不带 state** —— 5.13.2 账号域
+	// 提供者由 Bearer 定位账号）。12151 是「token 已发、账号信息还在
 	// 落库」的 pending 态，提示重试而不是当成失败。
 	var acct struct {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	// login/account 真机带 x-domain + Bearer + 三个 x-no-*（无 x-no-authorization）。
+	// account 真机带 x-domain + Bearer + 四个 x-no-*（无 x-no-authorization）。
 	acctHeaders := withExtra(commonHeaders(site), site.HeadersForAccount(tok.AccessToken))
-	acctRaw, _, errAcct := doJSON(client, http.MethodGet, site.API+"/v2/plugin/login/account?state="+ls.State, acctHeaders, nil)
+	acctRaw, _, errAcct := doJSON(client, http.MethodGet, site.API+"/v2/plugin/account", acctHeaders, nil)
 	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	} else {

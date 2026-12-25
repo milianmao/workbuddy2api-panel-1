@@ -464,6 +464,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/update/install", p.installUpdate)
 	// 更新通道探测（issue #198）：分别探版本元数据与资产下载两条路。
 	p.mux.HandleFunc("POST /panel/api/update/probe", p.probeUpdate)
+	// 设备风控令牌（X-Device-Token）：状态查询与热推送（受 Bearer api_key 与跨站写闸保护）。
+	p.mux.HandleFunc("GET /panel/api/device_token", p.deviceTokenStatus)
+	p.mux.HandleFunc("POST /panel/api/device_token", p.deviceTokenUpdate)
 }
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。
@@ -2318,6 +2321,11 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 	if err != nil && isSessionDeadErr(err) {
 		switch p.cfg.Upstream.VerifySessionByRefresh(a) {
 		case upstream.VerifyAlive:
+			// 上游已轮换 RT：必须落盘，否则重启拿旧 RT 刷新 = 账号真死。
+			// （判词是「会话仍活」，下一次启动若还拿旧 RT，求证就会变成 VerifyDead。）
+			if serr := a.SaveAtomicRetry(); serr != nil {
+				log.Printf("ERR: panel: probe_ban uid=%s: refresh 成功但落盘失败: %v", uid, serr)
+			}
 			resp["verdict"] = "blocked"
 			resp["detail"] = err.Error()
 			resp["advice"] = "会话仍有效，但请求被上游风控拦截（可能仍是 11140 封禁）—— 继续观察，勿反复 revive"
@@ -2325,6 +2333,12 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, resp)
 			return
 		case upstream.VerifyInconclusive:
+			// VerifyInconclusive 也可能已经刷成功了：refresh 的判词由 classify 决定，
+			// 网络/5xx/429/WAF 拦在 refresh 端点自己身上时上游已经换过 RT，落盘同样
+			// 不能省。宁可多写一次（幂等），不可漏掉轮换。
+			if serr := a.SaveAtomicRetry(); serr != nil {
+				log.Printf("ERR: panel: probe_ban uid=%s: refresh 求证后落盘失败: %v", uid, serr)
+			}
 			resp["verdict"] = "inconclusive"
 			resp["detail"] = err.Error()
 			resp["advice"] = "refresh 未给出明确判词（网络/限流等），稍后再试"

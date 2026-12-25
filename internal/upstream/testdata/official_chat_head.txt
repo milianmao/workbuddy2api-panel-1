@@ -27,6 +27,8 @@ X-Conversation-Message-ID: 01a194adc6bc7205b0d188e0c9b6a728
 X-Conversation-Request-ID: 01a194ad31c27d81804ee9915cf954fb
 X-Root-Request-ID: 01a194ad31c27d81804ee9915cf954fb
 X-Agent-Type: main
+X-Agent-Core: agent-cli
+X-Feature-Module:
 baggage: buddyId=,buddyName=,codebuddy.session_id=f7c6c392-e016-43bb-beca-ab918b436668,codebuddy.conversation_request_id=01a194ad31c27d81804ee9915cf954fb
 Content-Encoding: gzip
 traceparent: 00-7458e488eb564b059622db42023ae293-82e31fea372dea0e-01

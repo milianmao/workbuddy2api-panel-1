@@ -31,6 +31,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -1107,7 +1108,7 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.5 分发包）。
+	// 空 = 内置默认（对齐官方 CN 5.13.2 / GL 5.12.5 分发包）。
 	ClientVersion string
 
 	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN 分发包内置 CLI 2.185.0，GL 为 2.181.0）。
@@ -1185,6 +1186,10 @@ type Client struct {
 	// nil = 拿不到凭证 → 3D 一律回 503，不发请求。启动期挂载；凭证内容不进日志、
 	// 不进错误串、不落盘。
 	ThreeDCredential ThreeDCredential
+
+	// Qimei 国内版设备指纹缓存（见 internal/qimei）。nil = 不注入 qimei36 字段
+	//（测试构造的裸 Client、显式关闭）。装配期挂载、运行期只读。
+	Qimei *qimei.Store
 }
 
 // acctClientPair 某出口的双 http.Client（常规 + chat 流式），随 transport 实例一起更新。
@@ -3023,6 +3028,7 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	// X-Client-*：真机 /v3/config 3/3 条都带（含 CLI 两段式 UA 那条），
 	// 证明注入挂在共享 HTTP 层而非某个 RPC 模块上。按 realm 隔离注入。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	resp, err := c.do(req, a, false)
 	if err != nil {
 		return nil, nil, err

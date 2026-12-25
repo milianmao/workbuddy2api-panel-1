@@ -57,6 +57,14 @@ var officialHeadOrder = map[string][]string{
 		"X-Conversation-Request-ID",
 		"X-Root-Request-ID",
 		"X-Agent-Type",
+		// X-Agent-Core / X-Feature-Module 紧随 X-Agent-Type：5.13.2 prepareContext 尾部
+		// 连着三次 setHeaderCaseInsensitive（AGENT_TYPE → AGENT_CORE → FEATURE_MODULE），
+		// 而 setHeaderCaseInsensitive 是「先删同名大小写变体、再赋值」——键因此落到插入序
+		// 末尾，wire 位置跟着尾部调用序走。同一机制已被夹具佐证：X-Agent-Type 只在尾部
+		// 出现一次，真机就排在 X-Root-Request-ID 之后（X-Root-Request-ID 同样是尾部
+		// setHeaderCaseInsensitive 写的）。夹具本身是 5.9.3 的，没有这两个头。
+		"X-Agent-Core",
+		"X-Feature-Module",
 		"baggage",
 		"Content-Encoding",
 		"traceparent",

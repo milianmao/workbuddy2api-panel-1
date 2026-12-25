@@ -23,8 +23,7 @@ package upstream
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,9 +32,11 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/qimei"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -49,22 +50,25 @@ const (
 	// **按 realm 分开**（2026-10-30 双版本抓包实测）：两版上报的版本三元组不同，
 	// 且 commit/releaseDate 是打包期常量、无法从版本号推导：
 	//
-	//	CN 5.13.1    ideVersion 5.13.1 commit 61cd03a9… releaseDate 1796898248490
+	//	CN 5.13.2    ideVersion 5.13.2 commit 396a5079… releaseDate 1797426483995
 	//	global 5.12.5 ideVersion 5.12.5 commit fa32a818… releaseDate 1797266420316
 	//
-	// CN 三元组 2026-12-16 按本机 5.13.1 分发包与 /v2/report 真机 body 双证：
-	//   genieVersion = 5.13.1
-	//   commit       = 61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b
-	//   date         = 2026-12-10T10:24:08.490Z → 1796898248490
-	// 动态抓包 /v2/report 上报体里 ideVersion/extVersion=5.13.1、commit/releaseDate 即上值。
+	// CN 三元组 2026-12-23 按 5.13.2 分发包 cli/product.json 重采（静态取值）：
+	//   genieVersion = 5.13.2
+	//   commit       = 396a5079cb16c7d9d49ab5d5883f41eebff8c92c
+	//   date         = 2026-12-16T13:08:03.995Z → 1797426483995
+	// 上一版 5.13.1（2026-12-16 本机 5.13.1 分发包与 /v2/report 真机 body 双证）：
+	//   commit 61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b / date 2026-12-10T10:24:08.490Z
+	//   → 1796898248490。5.13.2 未重抓 /v2/report，上报体 ideVersion/extVersion/commit/
+	//   releaseDate 按 product.json 的同名三元组取值。
 	//
 	// 旧值（5.12.3：ecf7b820… / 1796233767233）来自 5.12.3 分发包。
 	//
 	// 此前不分档、恒用 global 的三元组，等于给每个国内号都盖了国际版的包指纹
 	// （版本号与安装清单自相矛盾），是最容易被设备侧写识破的一处。
-	desktopVersionCN         = "5.13.1"
-	desktopCommitCN          = "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b"
-	desktopReleaseDateCN     = int64(1796898248490)
+	desktopVersionCN         = "5.13.2"
+	desktopCommitCN          = "396a5079cb16c7d9d49ab5d5883f41eebff8c92c"
+	desktopReleaseDateCN     = int64(1797426483995)
 	// global 三元组 2026-12-16 按本机国际版 5.12.5 分发包与 /v2/report 真机 body 双证：
 	//   ideVersion  = 5.12.5
 	//   commit      = fa32a818e8923b79bf4e17240ef9391f9ed128cb
@@ -79,7 +83,7 @@ const (
 func (c *Client) desktopBase(a *auth.Auth) string { return c.chatBase(a) }
 
 // desktopUAFor 桌面端 UA：两段品牌一致（与业务链路同源，都是 SDK 的 buildUserAgent）。
-// CN 5.13.1 → `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`；
+// CN 5.13.2 → `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`；
 // global 5.12.5 → `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`
 // （global 版本段 2026-12-16 按本机 5.12.5 分发包静态重采，/v2/report 真机 body 双证）。
 func desktopUAFor(a *auth.Auth) string {
@@ -109,11 +113,43 @@ func (c *Client) desktopHost(a *auth.Auth) string {
 	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://"), "/")
 }
 
-// deriveID 由 uid 稳定派生一个 36 位 hex 设备标识（machineId/qimei36 复用），
-// 幂等：同一账号每次生成相同值，模拟固定设备。
-func deriveID(a *auth.Auth, salt string) string {
-	sum := sha256.Sum256([]byte(salt + ":" + a.UID))
-	return hex.EncodeToString(sum[:18]) // 36 hex chars
+// uuidV4Shape 桌面端 deviceId / machineId 的形状：8-4-4-4-12 带横线、小写、v4
+// （version 位 4、variant 位 8/9/a/b）。真机 MachineGuid 实测即此形状。
+var uuidV4Shape = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// sessionID 进程级会话 id：**每次启动一枚**随机 v4 UUID。
+//
+// 桌面端 WorkbuddyClientInfoProvider 构造时 `this.fallbackSessionId = randomUUID()`，
+// initClientInfo 与 buildFallbackClientInfo 都取它 —— 一次启动一枚，不随账号变、
+// 也不跨重启保持。旧实现按 uid 派生一个恒定值，等于把「每次启动都换」的字段钉死，
+// 跨重启不变反而成了指纹。
+//
+// 一个面板进程服务多个账号时共用这一枚，与真机「一次启动一个 sessionId」同构。
+var sessionID = sync.OnceValue(func() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "" // 熵源不可用：调用方省略该键，不编一个
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+})
+
+// machineIDFor 该账号的机器 UUID（8-4-4-4-12 带横线、小写、v4 形状）。
+//
+// 桌面端 machine-uuid.js 的 winUuid()：`reg query HKLM\SOFTWARE\Microsoft\Cryptography
+// /v MachineGuid`，正则 `\w{8}-\w{4}-\w{4}-\w{4}-\w{12}` 原样取回；取不到退
+// `wmic csproduct get UUID`，再取不到退 randomUUID()。进程内记忆化 —— 是**带横线的
+// UUID**，不是 36 位无横线十六进制。旧实现发的是 sha256 派生的 36 hex，形状一眼假。
+//
+// 取值与 qimei 签发画像同源（qimei.ProfileFor(uid).MachineID）：一号一机、长期不变，
+// 与 MachineGuid「装系统时生成一次、之后恒定」的语义一致。国际版同样适用 —— 它只是
+// 一枚 UUID，不依赖 qimei。
+func machineIDFor(a *auth.Auth) string {
+	if a == nil || a.UID == "" {
+		return ""
+	}
+	return qimei.ProfileFor(a.UID).MachineID
 }
 
 // DesktopEvent 桌面端事件：业务字段任意（map），公共指纹由 ReportDesktopEvent 注入。
@@ -121,9 +157,17 @@ type DesktopEvent map[string]any
 
 // desktopFingerprint 公共桌面指纹字段（注入每个事件，覆盖同名业务键）。
 // 版本三元组按 realm 取（见 desktopTriple）；qimei36 仅国内版有（见下）。
-func desktopFingerprint(a *auth.Auth) map[string]any {
+func (c *Client) desktopFingerprint(a *auth.Auth) map[string]any {
 	now := time.Now().UnixMilli()
 	ver, commit, release := desktopTriple(a)
+	// 设备侧写与 qimei 签发画像同源（见 internal/qimei.ProfileFor）：qimei 说 i7-9700、
+	// 上报说 i5-11320H 这种自相矛盾，比缺字段更好认。国际版没有 qimei，画像没有来源，
+	// 沿用真机实测的固定值。
+	prof := qimei.ProfileFor(a.UID)
+	osVersion, cpuModel, cpuCores, memorySize := "10.0.28000", "11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz", 8, 16
+	if !a.IsGlobal() {
+		osVersion, cpuModel, cpuCores, memorySize = prof.OSBuild, prof.CPU, prof.Cores, prof.MemoryGB
+	}
 	fp := map[string]any{
 		"timezone":     "Asia/Shanghai",
 		"reportDelay":  2000,
@@ -136,27 +180,41 @@ func desktopFingerprint(a *auth.Auth) map[string]any {
 		"ideName":      "WorkBuddy",
 		"ideType":      "WorkBuddy",
 		"ideVersion":   ver,
-		"machineId":    deriveID(a, "machine"),
-		"sessionId":    deriveID(a, "session"),
 		"extName":      "workbuddy-desktop",
 		"extVersion":   ver,
 		"os":           "win32",
 		"arch":         "x64",
 		// osVersion / cpuModel / cpuCores / memorySize 是真机上报名（5.8.4 实测）：
 		// 这些字段上游侧用于设备侧写，缺 cpuModel 是最明显的「非桌面端」特征。
-		"osVersion":  "10.0.28000",
-		"cpuModel":   "11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz",
-		"cpuCores":   8,
-		"memorySize": 16,
+		"osVersion":  osVersion,
+		"cpuModel":   cpuModel,
+		"cpuCores":   cpuCores,
+		"memorySize": memorySize,
 		"timestamp":  now,
 		"presentAt":  now,
+	}
+	// machineId / sessionId：取不到就**省略这个键**，不发空串 —— 空串同样是一个
+	// 真机不会产生的值（同 qimei36 的处理）。
+	if mid := machineIDFor(a); mid != "" {
+		fp["machineId"] = mid
+	}
+	if sid := sessionID(); sid != "" {
+		fp["sessionId"] = sid
 	}
 	// qimei36：腾讯设备标识（36 位小写十六进制）。2026-10-20 双版本抓包实测——
 	// 国内版每个 report 事件都带，国际版**一条都不带**（CN 28 键 vs GL 27 键，
 	// 差集恰好只有 qimei36）。故按 realm 条件注入：给国际版补这个键反而是伪造。
-	// 取值按 uid 稳定派生（同 deriveID 口径），保证同号跨重启恒同值。
+	//
+	// 取值来自 snowflake 现场签发（internal/qimei），**不再是 uid 的 sha256**：派生值
+	// 的尾部结构与真值对不上（真值 pos24-28 恒为 10001/30001、pos31 恒为 1、pos34-35
+	// 落在 {16,17,18,19,1e}，17/17 样本；哈希撞上的概率约 1/52 万），单看格式就能判掉。
+	//
+	// 拿不到时**省略这个键**（桌面端 SDK 失败时就是这个行为）：首次签发在后台进行，
+	// 本次上报照发不误，后续事件自动带上。编一个 hash 填进来比缺一个键更显眼。
 	if a != nil && !a.IsGlobal() {
-		fp["qimei36"] = deriveID(a, "qimei")
+		if q := c.Qimei.Get(a.UID); q != "" {
+			fp["qimei36"] = q
+		}
 	}
 	return fp
 }
@@ -168,7 +226,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	if len(events) == 0 {
 		return fmt.Errorf("desktop report: no events")
 	}
-	fp := desktopFingerprint(a)
+	fp := c.desktopFingerprint(a)
 	arr := make([]map[string]any, 0, len(events))
 	for _, ev := range events {
 		m := map[string]any{}
@@ -219,6 +277,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	// /v2/report 是 issue #257 点名的 RPC 族路径：真机 5.11.3 每条都带
 	// X-Client-*（7/7），按 realm 隔离注入（国际版不发）。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	_, err = c.doJSON(a, req)
 	return err
 }
@@ -320,6 +379,7 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	}
 	// 真机 /v2/user-asset/appearance/set 同属首方 RPC 族，同样带 X-Client-*。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	_, err = c.doJSON(a, req)
 	return err
 }
@@ -367,7 +427,7 @@ func DesktopAutomationCreateEvent(name string) DesktopEvent {
 //	Accept: application/json, text/plain, */*
 //	Content-Type: application/json;charset=UTF-8
 //	X-Request-ID / X-Product: SaaS
-//	User-Agent: WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	User-Agent: WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 //	Authorization / X-User-Id / X-Domain: www.workbuddy.cn
 //
 // **没有** sec-ch-ua / Sec-Fetch-* / Origin / Referer / x-client-platform。
@@ -384,8 +444,12 @@ func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, ele
 		"eventCode": eventCode, "timestamp": time.Now().UnixMilli(), "reportDelay": 0,
 		"pageURL": pageURL, "elementId": elementID, "elementName": elementName,
 		"os": "Win32", "arch": "", "osVersion": "10.0", "userAgent": ua,
-		"machineId": deriveID(a, "webmachine"), "userId": a.UID,
+		"userId": a.UID,
 		"userNickname": a.Nickname, "enterpriseId": a.EnterpriseID,
+	}
+	// 与桌面事件同口径：取不到 machineId 就省略这个键，不发空串。
+	if mid := machineIDFor(a); mid != "" {
+		ev["machineId"] = mid
 	}
 	raw, err := json.Marshal([]map[string]any{ev})
 	if err != nil {
@@ -420,6 +484,7 @@ func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, ele
 	// 渲染器族的 /v2/report 同样带 X-Client-*（2026-11-18 抓包：带 X-Requested-With
 	// 的那几条也齐带三头），故这里与 ReportDesktopEvent 同口径注入。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	_, err = c.doJSON(a, req)
 	return err
 }
@@ -531,6 +596,7 @@ func (c *Client) marketExpertList(a *auth.Auth, body map[string]any) ([]MarketEx
 	}
 	// 真机 /portal/operation-platform/* 同样带 X-Client-*（3/3 条 expert/list）。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	var out struct {
 		Experts []MarketExpert `json:"experts"`
 	}

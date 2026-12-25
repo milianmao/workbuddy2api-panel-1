@@ -63,9 +63,9 @@ func TestReportDesktopEventFingerprint(t *testing.T) {
 	if ev["mode"] != "craft" {
 		t.Errorf("业务字段 mode=%v 被指纹覆盖或缺失", ev["mode"])
 	}
-	// machineId 应为 uid 稳定派生（36 hex）。
-	if len(ev["machineId"].(string)) != 36 {
-		t.Errorf("machineId 长度=%d want 36", len(ev["machineId"].(string)))
+	// machineId 应是带横线的 v4 UUID（桌面端取 OS MachineGuid），不是 36 位无横线 hex。
+	if got := ev["machineId"].(string); !uuidV4Shape.MatchString(got) {
+		t.Errorf("machineId=%q 不是 8-4-4-4-12 的 v4 UUID 形状", got)
 	}
 }
 

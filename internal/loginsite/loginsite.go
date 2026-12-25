@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/deviceid"
 )
 
 // ClientVersion 官方 CLI 版本。UA 与授权链接的 version 参数同源。
@@ -27,7 +29,7 @@ const ClientVersion = "2.176.0"
 
 // ClientUA 设备授权链路的 User-Agent（CodeBuddy CLI 家族形态）。
 //
-// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.13.1 国内 / 5.12.5 国际）的设备码
+// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.13.2 国内 / 5.12.5 国际）的设备码
 // 三端点实测发的是桌面端 RPC 族 UA，见 Site.UserAgent。
 const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 
@@ -37,10 +39,11 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // + resources/install-manifest.json appVersion 三处一致。
 // CLI 段 = 该包 cli/package.json 的 @genie/agent-cli，**随包走**。
 //
-// 国内侧 2026-12-16 按本机 5.13.1 分发包重采：install-manifest appVersion
-// = 5.13.1，cli/product.json genieVersion = 5.13.1，内置 CLI 升到 2.185.0
+// 国内侧 2026-12-23 按本机 5.13.2 分发包重采：cli/product.json
+// genieVersion = 5.13.2、commit = 396a5079cb16c7d9d49ab5d5883f41eebff8c92c、
+// date = 2026-12-16T13:08:03.995Z；内置 CLI 仍是 2.185.0
 // （cli/package.json @genie/agent-cli version，客户端 resolveBundledCliUserAgent()
-// 原样拼成 `CLI/<ver>`）。
+// 原样拼成 `CLI/<ver>`）。5.13.1 → 5.13.2 只动桌面端版本段，CLI 段未变。
 //
 // 国际侧 2026-12-16 按本机 5.12.5 分发包（D:/software/WorkBuddyAI）重采：
 // install-manifest appVersion = 5.12.5，cli/product.json genieVersion = 5.12.5，
@@ -49,7 +52,7 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // （`workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`），版本段按当前包走。
 // 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包，已过期。
 const (
-	ClientVersionWorkBuddyCN  = "5.13.1"
+	ClientVersionWorkBuddyCN  = "5.13.2"
 	ClientVersionWorkBuddyGL  = "5.12.5"
 	ClientVersionBuiltinCLICN = "2.185.0"
 	ClientVersionBuiltinCLIGL = "2.181.0"
@@ -77,12 +80,12 @@ type Site struct {
 	// Platform 授权页 platform 口径。官方只对 platform=workbuddy 追加
 	// ww_device_nonce（桌面端设备绑定），其余站点只追加 version。
 	Platform string
-	// UserAgent 设备码三端点（auth/state、auth/token、login/account）的 UA。
+	// UserAgent 设备码三端点（auth/state、auth/token、account）的 UA。
 	//
 	// 2026-10-30 真机实测：这三条走的是桌面端 **RPC 族** UA，与业务链路同源，
 	// 不是 `CLI/<ver> CodeBuddy/<ver>`：
 	//
-	//	CN 5.13.1  WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+	//	CN 5.13.2  WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
 	//	GL 5.12.5  workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 	//
 	// 形态结论来自 10-30 那轮（当时代码装的是 GL 5.9.4），版本段按当前分发包走：
@@ -118,7 +121,7 @@ type Site struct {
 // authentication.attributes.platform（**不是** 顶层 platform 字段，那个是 "CLI"）。
 // 2026-10-30 真机实测：
 //
-//	CN 5.13.1  POST /v2/plugin/auth/state?platform=workbuddy
+//	CN 5.13.2  POST /v2/plugin/auth/state?platform=workbuddy
 //	GL 5.12.5  POST /v2/plugin/auth/state?platform=workbuddy-ai
 //
 // 旧实现一律发 platform=CLI —— 取了顶层字段，两个真机形态都不符。
@@ -191,6 +194,18 @@ func ValidID(id string) bool {
 //
 // `platform` 取站点自己的 Platform（真机 CN=workbuddy / workbuddy.ai=workbuddy-ai），
 // 不再硬编码 CLI——见 var 块上方注释。
+//
+// **account 端点 2026-12-23 改口径**：5.13.2 的 product.json 是
+// authentication.type=account-scoped-external-link，装配的是
+// AccountScopedExternalLinkAuthenticationProvider，它的账号拉取是
+// `GET /v2/plugin/account`——**不带 state 查询参数**（账号由 Bearer 定位，不是由
+// 登录 state 定位）。旧实现打的是 legacy ExternalLinkAuthenticationProvider 的
+// `GET /v2/plugin/login/account?state=`，那是另一条提供者；两者返回的账号对象同形
+// （都过 normalizeAccountAvatar：uid / enterpriseId / nickname），但 URL 不同。
+//
+// 两条提供者在 5.13.2 的 app.asar 里**并存**（legacy 那条仍带着
+// `login/account?state=`），所以旧 URL 不会被上游 404；这里切到实际接线的那条，
+// 是因为「面板冒充的是当前客户端」——真机此刻发的是 /v2/plugin/account。
 func (s Site) Endpoints() (state, token, account, origin string) {
 	platform := s.Platform
 	if platform == "" {
@@ -198,13 +213,13 @@ func (s Site) Endpoints() (state, token, account, origin string) {
 	}
 	return s.API + "/v2/plugin/auth/state?platform=" + platform,
 		s.API + "/v2/plugin/auth/token?state=",
-		s.API + "/v2/plugin/login/account?state=",
+		s.API + "/v2/plugin/account",
 		s.Origin
 }
 
 // EndpointHeaders 设备码三端点的公共出站头族（真机形态）。
 //
-// 2026-10-30 双版本逐头核对，三端点（auth/state、auth/token、login/account）共同拥有：
+// 2026-10-30 双版本逐头核对，三端点（auth/state、auth/token、account）共同拥有：
 //
 //	accept: application/json, text/plain, */*
 //	user-agent: <Site.UserAgent>（RPC 族；空则回落 ClientUA）
@@ -212,7 +227,7 @@ func (s Site) Endpoints() (state, token, account, origin string) {
 //	x-request-id: 32 hex 纯随机（无时间前缀）
 //
 // **不含 Content-Type**：只有 POST（auth/state）带 `application/json`；两条 GET
-// （auth/token、login/account）真机没有该头——GET 无请求体，带上是多余形态。
+// （auth/token、account）真机没有该头——GET 无请求体，带上是多余形态。
 //
 // 且**不发** Origin / Referer / X-Requested-With —— 旧实现在这里发了三者，等于给
 // 「桌面端 node fetch」盖上一层浏览器痕迹（浏览器同源语义只属于「打开授权页」那一步）。
@@ -266,13 +281,25 @@ func (s Site) host() string {
 
 // sentinelNo 未鉴权/未落库端点的 x-no-* 哨兵头。
 //
-// 真机值是字符串 "true"（不是 "1"）；auth/state 与 auth/token 四个全发，
-// login/account 只发后三个（它已带 Bearer，唯一缺的是「账号信息还没落库」）。
+// 真机值是字符串 "true"（不是 "1"）。5.13.2 的口径（main/common2.js
+// AccountScopedExternalLinkAuthenticationProvider，即 product.json
+// authentication.type=account-scoped-external-link 实际装配的那条）：
+//
+//	auth/state    5 个：x-no-authorization / x-no-user-id / x-no-enterprise-id /
+//	                    x-no-department-info / x-no-tenant-id
+//	auth/token    5 个：同上
+//	account       4 个：x-no-user-id / x-no-enterprise-id / x-no-department-info /
+//	                    x-no-tenant-id（已带 Bearer，故无 x-no-authorization）
+//
+// 旧实现只发 4 / 3 个，缺 x-no-tenant-id —— 该头是「别给我注入 X-Tenant-Id」的闸门
+// （AuthenticationHttpInterceptor 在 enterpriseId 存在且没有 x-no-tenant-id 时会补
+// X-Tenant-Id），缺了它就等于把企业号身份声明成一个尚未落库的空壳，与真机不符。
 func sentinelNo(noAuth bool) map[string]string {
 	out := map[string]string{
-		"X-No-User-Id":        "true",
-		"X-No-Enterprise-Id":  "true",
+		"X-No-User-Id":         "true",
+		"X-No-Enterprise-Id":   "true",
 		"X-No-Department-Info": "true",
+		"X-No-Tenant-Id":       "true",
 	}
 	if noAuth {
 		out["X-No-Authorization"] = "true"
@@ -284,8 +311,15 @@ func sentinelNo(noAuth bool) map[string]string {
 //
 // 真机（CN / GL 同形）：
 //
-//	公共头 + x-domain + 四个 x-no-* + x-custom-channel-id: unknown
+//	公共头 + x-domain + 五个 x-no-*（含 x-no-tenant-id）+ x-custom-channel-id: unknown
 //	+ x-device-token（取到才发；空则不发，不伪造）
+//	+ 设备上报三头（X-Device-Id / X-Channel-Device-Id / X-Device-Name）
+//
+// 设备上报三头来自 5.13.2 的 device-report provider：它的路径白名单
+// [/\/auth\/state$/, /\/auth-v2\/realms\/[^/]+\/signin\/[^/]+\/login$/, /\/auth\/sessions\/report$/]
+// 覆盖 auth/state，而 **auth/token 不在白名单里** —— 所以 HeadersForToken 一个都不带。
+// 取值由 internal/deviceid 复刻（getStableDeviceId / getFriendlyDeviceName），设备 id
+// 取不到时三头整体缺席（客户端 `if(!e) return` 同款，伪造比缺失更显眼）。
 func (s Site) HeadersForState(deviceToken string) map[string]string {
 	h := s.EndpointHeaders()
 	// 只有 POST 带 Content-Type（真机两条 GET 都没有）。
@@ -299,13 +333,16 @@ func (s Site) HeadersForState(deviceToken string) map[string]string {
 	if deviceToken != "" {
 		h["X-Device-Token"] = deviceToken
 	}
+	for k, v := range deviceid.Default().ReportHeaders() {
+		h[k] = v
+	}
 	return h
 }
 
 // HeadersForToken GET /v2/plugin/auth/token 的出站头。
 //
 // 真机**没有 x-domain**（与 state / account 不同，这是唯一缺它的端点）：
-// 公共头 + 四个 x-no-*，无 x-device-token、无 x-custom-channel-id。
+// 公共头 + 五个 x-no-*（含 x-no-tenant-id），无 x-device-token、无 x-custom-channel-id。
 func (s Site) HeadersForToken() map[string]string {
 	h := s.EndpointHeaders()
 	for k, v := range sentinelNo(true) {
@@ -314,10 +351,12 @@ func (s Site) HeadersForToken() map[string]string {
 	return h
 }
 
-// HeadersForAccount GET /v2/plugin/login/account 的出站头。
+// HeadersForAccount GET /v2/plugin/account 的出站头。
 //
-// 真机：公共头 + x-domain + Authorization + 三个 x-no-*（**无** x-no-authorization，
-// 但仍有 x-no-user-id —— token 已发、uid 还没落库，这正是该端点的语义）。
+// 真机（AccountScopedExternalLinkAuthenticationProvider.fetchCurrentAccount）：
+// 公共头 + x-domain + Authorization + 四个 x-no-*（x-no-user-id / x-no-enterprise-id /
+// x-no-department-info / **x-no-tenant-id**；**无** x-no-authorization —— token 已发，
+// 唯一缺的是「账号信息还没落库」这层声明）。
 func (s Site) HeadersForAccount(accessToken string) map[string]string {
 	h := s.EndpointHeaders()
 	h["X-Domain"] = s.host()
@@ -386,7 +425,7 @@ func CodeFatal(code int) bool {
 // DecorateAuthURL 按真机实测补齐授权链接参数（对应官方的 appendHostLoginJourneyParams /
 // appendAuthUrlParams / appendLoginPageHintParams）：
 //
-//	version=<site.Version>      官方写自己的包版本（CN 5.13.1 / GL 5.12.5，与 UA 同源）；
+//	version=<site.Version>      官方写自己的包版本（CN 5.13.2 / GL 5.12.5，与 UA 同源）；
 //	                            CN 授权页会把它转给 console/auth/risk-context 并编进回调
 //	loginSessionId=<id>         官方客户端本地生成的登录会话标识；只对 platform=workbuddy
 //	                            （CN）追加，授权页读它并原样带进 signin-callback
@@ -395,9 +434,12 @@ func CodeFatal(code int) bool {
 // 2026-11-14 两侧真机链接原文（脱敏）：
 //
 //	CN : /login?platform=workbuddy&state=…&version=5.13.1&loginSessionId=<uuid>
+//	     （2026-11-14 那轮抓包原文，库里装的就是 5.13.1；当前按 5.13.2 分发包取值）
 //	          &traceparent=00-…&login_owner_id=<uuid>&ww_device_nonce=<nonce>
+//
 // GL : /login/?platform=workbuddy-ai&state=…&version=<GL 包版本>
-//      （2026-11-14 那轮原文是 version=5.9.4，库里装的就是 5.9.4）
+//
+//	（2026-11-14 那轮原文是 version=5.9.4，库里装的就是 5.9.4）
 //
 // traceparent / login_owner_id 是客户端自己的链路与宿主标识，本仓没有等价物，
 // 不伪造（错值比缺值更容易被判异常）。

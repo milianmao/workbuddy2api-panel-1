@@ -136,7 +136,7 @@ var loginHTTP = &http.Client{
 // commonHeaders 设备码端点的公共头族（真机形态，见 loginsite.Site.EndpointHeaders）。
 //
 // 不再发 Origin / Referer / X-Requested-With：2026-10-30 双版本真机抓包显示这三条
-// 端点（auth/state、auth/token、login/account）由桌面端 node fetch 发出，恒无这三个头
+// 端点（auth/state、auth/token、account）由桌面端 node fetch 发出，恒无这三个头
 // ——浏览器同源语义只出现在「打开授权页」那一步，不在 API 调用上。
 //
 // 三端点的**差异头**（x-domain / x-no-* / x-device-token / Authorization）由
@@ -164,7 +164,7 @@ func tokenHeaders(site loginSite) map[string]string {
 	return site.HeadersForToken()
 }
 
-// accountHeaders GET /v2/plugin/login/account 的头族（带 Bearer，x-no-authorization 缺席）。
+// accountHeaders GET /v2/plugin/account 的头族（带 Bearer，x-no-authorization 缺席）。
 func accountHeaders(site loginSite, accessToken string) map[string]string {
 	return site.HeadersForAccount(accessToken)
 }
@@ -526,7 +526,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "proxy: "+err.Error())
 		return
 	}
-	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 四个 x-no-*。
+	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 五个 x-no-*。
 	data, status, err := doJSON(route, r.Context(), http.MethodPost, epState, stateHeaders(site, loginDeviceToken()), bytes.NewReader([]byte("{}")), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
@@ -692,7 +692,10 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	acctRaw, _, errAcct := doJSON(route, r.Context(), http.MethodGet, epAcct+url.QueryEscape(state), accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
+	// 5.13.2 的账号域提供者打的是 GET /v2/plugin/account —— **不带 state**：账号由
+	// Bearer 定位（fetchCurrentAccount），state 只属于 auth/token 那一步。epAcct 已是
+	// 完整 URL，不再拼 state（旧实现是 epAcct+url.QueryEscape(state)）。
+	acctRaw, _, errAcct := doJSON(route, r.Context(), http.MethodGet, epAcct, accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
 	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	} else {

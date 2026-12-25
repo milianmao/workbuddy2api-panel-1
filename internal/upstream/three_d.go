@@ -14,11 +14,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 )
 
 const (
@@ -132,12 +134,20 @@ func (c *Client) threeDTempToken(ctx context.Context, a *auth.Auth) (string, err
 // 取凭证失败，不该被当成账号健康问题去冷却换号。
 //
 // 静态 API Key 账号（ck_/pt_ 前缀）没有 OAuth 身份，永远签不出来，直接短路。
+//
+// 本函数是 refresh 事务的调用方，按 VerifySessionByRefresh 写明的分工负责落盘：
+// 上游会轮换 RT，不落盘重启即拿旧 RT 刷新 = 账号真死。SaveAtomicRetry 自带重试
+// （写盘偶发失败不丢凭证），失败只记日志——签发本身已经成功，不能因为落盘失败
+// 把一份可用凭证判成取凭证失败。
 func (c *Client) FetchClientTempKey(ctx context.Context, a *auth.Auth) (string, time.Time, error) {
 	if a == nil || a.IsAPIKey() {
 		return "", time.Time{}, ErrThreeDNoCredential
 	}
 	if err := c.RefreshTokenIfNeeded(a, 0); err != nil {
 		return "", time.Time{}, fmt.Errorf("%w: refresh: %v", ErrThreeDNoCredential, err)
+	} else if err := a.SaveAtomicRetry(); err != nil {
+		log.Printf("ERR: [3d] 账号 %s refresh 后落盘失败（凭证未持久化，重启会退回旧 refresh token）: %v",
+			logfmt.UID8(a.UID), err)
 	}
 	endpoint := c.chatBase(a) + threeDKeyPath
 	payload, err := json.Marshal(map[string]any{

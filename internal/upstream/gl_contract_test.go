@@ -46,6 +46,7 @@ var glGoldenCases = []cnGolden{
 			"accept", "authorization", "acp-connection-id", "b3", "baggage",
 			"content-type", "traceparent", "user-agent",
 			"x-agent-intent", "x-agent-purpose", "x-agent-runtime", "x-agent-type",
+			"x-agent-core", "x-feature-module",
 			"x-b3-parentspanid", "x-b3-sampled", "x-b3-spanid", "x-b3-traceid",
 			"x-codebuddy-request", "x-conversation-id", "x-conversation-message-id",
 			"x-conversation-request-id", "x-domain", "x-ide-name", "x-ide-type",

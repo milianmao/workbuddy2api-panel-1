@@ -34,7 +34,7 @@ func TestLoginWithProxy(t *testing.T) {
 					fmt.Fprint(w, `{"code":0,"data":{"state":"via-proxy","authUrl":"https://login.invalid/authorize?state=via-proxy"}}`)
 				case "/v2/plugin/auth/token":
 					fmt.Fprint(w, `{"code":0,"data":{"accessToken":"at","refreshToken":"rt","expiresIn":3600}}`)
-				case "/v2/plugin/login/account":
+				case "/v2/plugin/account":
 					fmt.Fprint(w, `{"code":0,"data":{"uid":"proxy-user","nickname":"代理登录"}}`)
 				default:
 					http.NotFound(w, r)
