@@ -139,6 +139,7 @@ func (h *Handler) fetchInRealm(w http.ResponseWriter, r *http.Request, target, r
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		data, ferr := h.cfg.Upstream.WebFetch(r.Context(), a, target)
 		if ferr == nil {
 			out, perr := normalizeFetchResponse(data, target)

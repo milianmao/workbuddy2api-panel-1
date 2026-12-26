@@ -804,3 +804,226 @@ func TestRunStopsAllOnCancel(t *testing.T) {
 		t.Errorf("退出后应停掉全部链，Len=%d", f.svc.Len())
 	}
 }
+
+// ---- 按需活跃模式（ActiveWindow > 0） ----
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func newActiveFixture(t *testing.T, window time.Duration) (*fixture, *fakeClock) {
+	t.Helper()
+	f := newFixture(t)
+	clk := newFakeClock()
+	f.svc.ActiveWindow = window
+	f.svc.Now = clk.Now
+	return f, clk
+}
+
+// TestActiveWindowIdleDoesNotStart 空闲时 reconcile 不起链、不发任何请求。
+func TestActiveWindowIdleDoesNotStart(t *testing.T) {
+	f, _ := newActiveFixture(t, 5*time.Minute)
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("空闲时不应起链，Len=%d", got)
+	}
+	if n := len(f.rec.hits); n != 0 {
+		t.Fatalf("空闲时不应发请求，hits=%d", n)
+	}
+}
+
+// TestActiveWindowTouchStartsAndExpires Touch 立刻起链；超窗后停链但保留上报标记；
+// 再次 Touch 唤醒跳过重复 report 继续 heartbeat。
+func TestActiveWindowTouchStartsAndExpires(t *testing.T) {
+	f, clk := newActiveFixture(t, 5*time.Minute)
+	f.svc.reconcile(context.Background())
+
+	f.svc.Touch(f.uid)
+	if got := f.svc.Len(); got != 1 {
+		t.Fatalf("Touch 后应立即起链，Len=%d", got)
+	}
+	r := f.svc.runnerFor(context.Background(), f.uid)
+	takeDelay(t, r)
+	tickAndDelay(t, r)
+	if got := f.rec.count(upstream.PresenceReportPath); got != 1 {
+		t.Fatalf("首次激活 report 次数=%d want 1", got)
+	}
+	if got := f.rec.count(upstream.PresenceHeartbeatPath); got != 1 {
+		t.Fatalf("首次激活 heartbeat 次数=%d want 1", got)
+	}
+	fp := f.svc.identity.Fingerprint(testUID, testEnt)
+	if !f.svc.markerFor(f.uid).Has(fp) {
+		t.Fatal("首次上报后应落标记")
+	}
+
+	// 推进 4m59s：仍在窗口内，不回收。
+	clk.Advance(5*time.Minute - time.Second)
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 1 {
+		t.Fatalf("未超窗不应回收，Len=%d", got)
+	}
+
+	// 再推进 2s（累计 5m01s）：超窗回收，但保留上报标记。
+	clk.Advance(2 * time.Second)
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("超窗应停链，Len=%d", got)
+	}
+	if !f.svc.markerFor(f.uid).Has(fp) {
+		t.Fatal("空闲停链不应清除设备上报标记")
+	}
+	if st := snapshot(r); !st.disposed || st.pending {
+		t.Fatalf("回收后的 runner 应 disposed 且无定时器，实际 %+v", st)
+	}
+
+	// 再次 Touch 唤醒：跳过重复 report，继续发 heartbeat。
+	f.svc.Touch(f.uid)
+	r2 := f.svc.runnerFor(context.Background(), f.uid)
+	takeDelay(t, r2)
+	tickAndDelay(t, r2)
+	if got := f.rec.count(upstream.PresenceReportPath); got != 1 {
+		t.Fatalf("再次唤醒不应重复 report，实际 %d", got)
+	}
+	if got := f.rec.count(upstream.PresenceHeartbeatPath); got != 2 {
+		t.Fatalf("再次唤醒应继续 heartbeat，实际 %d", got)
+	}
+}
+
+// TestActiveWindowInFlightKeepsAliveBeyondWindow 在途请求超过 ActiveWindow 期间保持存活；
+// 在途归零后超过 ActiveWindow 正常回收。
+func TestActiveWindowInFlightKeepsAliveBeyondWindow(t *testing.T) {
+	f, clk := newActiveFixture(t, 5*time.Minute)
+	f.svc.reconcile(context.Background())
+
+	f.acc.setStatus(f.uid, pool.Status{InFlight: 1})
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 1 {
+		t.Fatalf("在途请求应激活存在链，Len=%d", got)
+	}
+	r := f.svc.runnerFor(context.Background(), f.uid)
+	takeDelay(t, r)
+	tickAndDelay(t, r)
+
+	clk.Advance(10 * time.Minute)
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 1 {
+		t.Fatalf("在途期间即使超 10m 也不应停链，Len=%d", got)
+	}
+	tickAndDelay(t, r)
+	if got := f.rec.count(upstream.PresenceHeartbeatPath); got != 2 {
+		t.Fatalf("在途期间应继续 heartbeat，实际 %d", got)
+	}
+
+	// 在途归零：刚刷新过 lastActive，立刻 reconcile 仍在窗口内；再推 5m01s 后停链。
+	f.acc.setStatus(f.uid, pool.Status{InFlight: 0})
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 1 {
+		t.Fatalf("在途刚结束不应立刻停链，Len=%d", got)
+	}
+	clk.Advance(5*time.Minute + time.Second)
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("归零后超窗应停链，Len=%d", got)
+	}
+}
+
+// TestActiveWindowTickEvictsWhenIdle 超过 ActiveWindow 后直接触发 tick 会就地回收且零请求。
+func TestActiveWindowTickEvictsWhenIdle(t *testing.T) {
+	f, clk := newActiveFixture(t, 5*time.Minute)
+	f.svc.reconcile(context.Background())
+	f.svc.Touch(f.uid)
+	r := f.svc.runnerFor(context.Background(), f.uid)
+	takeDelay(t, r)
+
+	clk.Advance(5*time.Minute + time.Second)
+	r.tick()
+
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("tick 发现超窗应自回收，Len=%d", got)
+	}
+	if n := len(f.rec.hits); n != 0 {
+		t.Fatalf("超窗 tick 不应发任何请求，hits=%d", n)
+	}
+	if st := snapshot(r); !st.disposed || st.pending {
+		t.Fatalf("自回收后 runner 应 disposed 且无定时器，实际 %+v", st)
+	}
+}
+
+// TestActiveWindowRenewDeadSurvivesIdleEviction renew_dead 账号空闲回收后同 token 再 Touch
+// 不复活，换新 token 重登后才恢复。
+func TestActiveWindowRenewDeadSurvivesIdleEviction(t *testing.T) {
+	f, clk := newActiveFixture(t, 5*time.Minute)
+	f.acc.setStatus(f.uid, pool.Status{RenewDead: true})
+	f.svc.reconcile(context.Background())
+
+	f.svc.Touch(f.uid)
+	if r := f.svc.runnerFor(context.Background(), f.uid); r == nil || !snapshot(r).stopped || snapshot(r).pending {
+		t.Fatalf("首次 Touch renew_dead 账号应保持停链")
+	}
+
+	// 空闲回收。
+	clk.Advance(6 * time.Minute)
+	f.svc.reconcile(context.Background())
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("空闲 renew_dead runner 也应回收，Len=%d", got)
+	}
+
+	// 即使 Status.RenewDead 被意外清掉，同死 token 再 Touch 仍不得复活。
+	f.acc.setStatus(f.uid, pool.Status{RenewDead: false})
+	f.svc.Touch(f.uid)
+	r := f.svc.runnerFor(context.Background(), f.uid)
+	if st := snapshot(r); !st.stopped || st.pending {
+		t.Fatalf("同死 token 再 Touch 不应复活，实际 %+v", st)
+	}
+
+	// 换新 token 重登后恢复。
+	f.acc.setAuth(newAuth("at-2"))
+	f.svc.Touch(f.uid)
+	if st := snapshot(r); st.stopped || !st.pending {
+		t.Fatalf("换新 token 后应复活并排程，实际 %+v", st)
+	}
+	takeDelay(t, r)
+}
+
+// TestTouchAfterStopAllDoesNotLeak Run 退出后再调 Touch 不得泄漏 runner。
+func TestTouchAfterStopAllDoesNotLeak(t *testing.T) {
+	f, _ := newActiveFixture(t, 5*time.Minute)
+	f.svc.ReconcileInterval = 5 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.svc.Run(ctx); close(done) }()
+
+	waitFor(t, func() bool { return f.svc.settled.Load() })
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("按需模式启动时不应起链，Len=%d", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ctx 取消后 Run 未返回")
+	}
+
+	f.svc.Touch(f.uid)
+	if got := f.svc.Len(); got != 0 {
+		t.Fatalf("stopAll 后 Touch 不得新建 runner，Len=%d", got)
+	}
+}

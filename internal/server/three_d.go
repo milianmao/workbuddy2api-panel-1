@@ -284,6 +284,7 @@ func (h *Handler) threeDGenerations(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
 		data, err := h.cfg.Upstream.ThreeDGenerations(r.Context(), a, body)
 		if err != nil {

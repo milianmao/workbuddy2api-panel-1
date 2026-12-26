@@ -396,6 +396,10 @@ type Config struct {
 		// 内出现 2 个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
 		// 0 = 关掉全池暂停，只保留「命中即停手」。改动需重启进程。
 		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
+		// PresenceActiveWindow 会话存在链按需活跃窗口（默认 "5m"）。
+		// 仅对正在调用（InFlight > 0）或最近该窗口内被真实请求调用的账号上报心跳，
+		// 超时停链并保留设备上报标记；设为 "0" 可退回全池常驻模式。改动需重启进程。
+		PresenceActiveWindow string `json:"presence_active_window"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -875,6 +879,8 @@ type Config struct {
 	ShutdownTimeoutDur time.Duration `json:"-"`
 	// ReloadIntervalDur 解析后的账号目录轮询间隔（issue #199）；0 = 关闭轮询。
 	ReloadIntervalDur time.Duration `json:"-"`
+	// PresenceActiveWindowDur 解析后的会话存在链按需活跃窗口；0 = 全池常驻。
+	PresenceActiveWindowDur time.Duration `json:"-"`
 }
 
 const legacyDefaultAuthDir = "./auths"
@@ -1077,6 +1083,7 @@ func Default() *Config {
 	c.Server.ShutdownTimeout = "30s"
 	c.Server.MaxPayloadBytes = 64 << 20
 	c.Upstream.RestrictionHoldSeconds = 1800
+	c.Upstream.PresenceActiveWindow = "5m"
 	c.Panel.Path = "/panel"
 	c.Panel.PackageDetailLimit = 5
 	// 导入后自动绑定代理（缺省开）+ 每节点绑定上限（缺省 5，见 panel 段注释）。
@@ -1447,6 +1454,9 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
 	}
+	if v := os.Getenv("WB2A_PRESENCE_ACTIVE_WINDOW"); v != "" {
+		c.Upstream.PresenceActiveWindow = v
+	}
 	if v := os.Getenv("WB2A_DUMP_UPSTREAM"); v != "" {
 		c.Upstream.DumpDir = v
 	}
@@ -1587,6 +1597,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_CLIENT_VERSION", "upstream.client_version", ""}, {"WB2A_CLI_VERSION", "upstream.cli_version", ""},
 		{"WB2A_CLIENT_NAME", "upstream.client_name", ""}, {"WB2A_DEVICE_TOKEN", "upstream.device_token", ""},
 		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
+		{"WB2A_PRESENCE_ACTIVE_WINDOW", "upstream.presence_active_window", ""},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
 		{"WB2A_PROMPT_MODE", "prompt.mode", ""}, {"WB2A_PROMPT_FILE", "prompt.file", ""},
@@ -1859,6 +1870,16 @@ func (c *Config) normalize() error {
 	// 11140 连坐暂停时长：0 = 关闭（只保留命中即停手），负值无意义。
 	if c.Upstream.RestrictionHoldSeconds < 0 {
 		return fmt.Errorf("upstream.restriction_hold_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.RestrictionHoldSeconds)
+	}
+	// 会话存在链按需活跃窗口：空值回落默认 5m；"0" 合法（退回全池常驻）；负值 fail fast。
+	if c.Upstream.PresenceActiveWindow == "" {
+		c.Upstream.PresenceActiveWindow = "5m"
+	}
+	if c.PresenceActiveWindowDur, err = time.ParseDuration(c.Upstream.PresenceActiveWindow); err != nil {
+		return fmt.Errorf("upstream.presence_active_window: %q %w", c.Upstream.PresenceActiveWindow, err)
+	}
+	if c.PresenceActiveWindowDur < 0 {
+		return fmt.Errorf("upstream.presence_active_window: 负时长 %q 无意义（0 = 全池常驻）", c.Upstream.PresenceActiveWindow)
 	}
 	if c.SoftRateDur, err = time.ParseDuration(c.Cooldown.SoftRate); err != nil {
 		return fmt.Errorf("cooldown.soft_rate: %w", err)

@@ -492,6 +492,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
 

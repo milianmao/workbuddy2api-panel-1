@@ -827,6 +827,12 @@ func main() {
 	}
 	// MCP serverInfo.version 与面板 /status 用同一个版本串（本地构建是 dev）。
 	server.BuildVersion = appVersion
+	// 会话存在链（对齐 5.13.2 SessionPresenceService）：默认仅对正在调用或最近
+	// upstream.presence_active_window（默认 5m）内被真实请求调用的账号上报设备/心跳；
+	// 设为 "0" 可退回全池常驻。标记目录与 state 同目录；ctx 取消时停掉全部链。
+	pres := presence.New(p, up, deviceid.Default(), stateSibling(cfg.StateFile, "presence"))
+	pres.IncludeDisabled = cfg.Schedule.IncludeDisabledInTasks
+	pres.ActiveWindow = cfg.PresenceActiveWindowDur
 	gw = server.NewHandler(server.Config{
 		Pool:              p,
 		Upstream:          up,
@@ -887,8 +893,9 @@ func main() {
 		// 伪流式：先聚合再合成 SSE，流内断流/空完成可换号（server.pseudo_stream，缺省关）。
 		PseudoStream: cfg.Server.PseudoStream,
 		// 6020/6021 渠道排队：网关内先等一轮（features.busy_retry / busy_wait_seconds）。
-		BusyRetry:   cfg.Features.BusyRetry,
-		BusyWaitMax: time.Duration(cfg.Features.BusyWaitSeconds) * time.Second,
+		BusyRetry:       cfg.Features.BusyRetry,
+		BusyWaitMax:     time.Duration(cfg.Features.BusyWaitSeconds) * time.Second,
+		OnAccountActive: pres.Touch,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -933,12 +940,6 @@ func main() {
 	}
 	defer pn.StopTaskJobs()
 	pn.ResumeTaskJobs()
-	// 会话存在链（对齐 5.13.2 SessionPresenceService）：每个登录态账号每指纹上报一次
-	// 设备、之后按上游给的间隔打心跳。面板此前整条链不存在——上游看到的是「登录了却
-	// 从不上线」的机器，这是「账号一直被踢下线」最直接的行为差异。恒开，不加配置项。
-	// 标记目录与 state 同目录；ctx 取消时停掉全部链。
-	pres := presence.New(p, up, deviceid.Default(), stateSibling(cfg.StateFile, "presence"))
-	pres.IncludeDisabled = cfg.Schedule.IncludeDisabledInTasks
 	go pres.Run(ctx)
 	go sch.Run(ctx)
 	sch.SetJitter(cfg.Schedule.BalanceRefreshJitterPermill, cfg.Schedule.TaskSweepJitterPermill)
@@ -1571,6 +1572,7 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("server.head_keepalive", current.Server.HeadKeepalive, next.Server.HeadKeepalive)
 	changed("server.pseudo_stream", current.Server.PseudoStream, next.Server.PseudoStream)
 	changed("upstream.restriction_hold_seconds", current.Upstream.RestrictionHoldSeconds, next.Upstream.RestrictionHoldSeconds)
+	changed("upstream.presence_active_window", current.Upstream.PresenceActiveWindow, next.Upstream.PresenceActiveWindow)
 	if !maps.Equal(current.Upstream.ModelHeaderTimeoutSeconds, next.Upstream.ModelHeaderTimeoutSeconds) {
 		out = append(out, "upstream.model_header_timeout_seconds")
 	}

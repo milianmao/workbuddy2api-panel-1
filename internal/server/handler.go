@@ -183,6 +183,15 @@ type Config struct {
 	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
 	// 默认 1800s；0 = 只保留「命中即停手」）。见 restrict.go。启动时读取。
 	RestrictionHold time.Duration
+	// OnAccountActive 账号被真实入站请求选中或释放时触发（可选；nil = 忽略）。
+	// 用于按需激活会话存在链（presence.Service.Touch），后台定时任务不走此处。
+	OnAccountActive func(uid string)
+}
+
+func (h *Handler) touchPresence(uid string) {
+	if uid != "" && h.cfg.OnAccountActive != nil {
+		h.cfg.OnAccountActive(uid)
+	}
 }
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
@@ -1971,11 +1980,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var heldUID string
 	defer func() {
 		if heldUID != "" {
+			h.touchPresence(heldUID)
 			h.cfg.Pool.Release(heldUID)
 		}
 	}()
 	releaseHeld := func() {
 		if heldUID != "" {
+			h.touchPresence(heldUID)
 			h.cfg.Pool.Release(heldUID)
 			heldUID = ""
 		}
@@ -2453,6 +2464,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 		heldUID = acct.UID
+		h.touchPresence(acct.UID)
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {

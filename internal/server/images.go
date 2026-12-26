@@ -143,6 +143,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
 
@@ -290,6 +291,7 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
 		data, ierr := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
 		if ierr != nil {

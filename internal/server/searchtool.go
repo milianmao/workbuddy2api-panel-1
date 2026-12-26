@@ -308,6 +308,7 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
 		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary}, nil)
 		if err != nil {
@@ -362,6 +363,7 @@ func (h *Handler) searchText(ctx context.Context, realm, model, query string) (s
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		raw, err := h.cfg.Upstream.Search(ctx, a, query, upstream.WebSearchDefaultMaxResults)
 		if err != nil {
 			var ue *upstream.Error

@@ -270,6 +270,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		var data json.RawMessage
 		var err error
 		if req.Deep {

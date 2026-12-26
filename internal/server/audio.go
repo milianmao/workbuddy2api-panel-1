@@ -150,6 +150,7 @@ func (h *Handler) speech(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		st.uid, st.nick, st.realm, st.attempts = a.UID, a.Nickname, realm, attempt+1
 		pcm, err := h.cfg.Upstream.Speech(r.Context(), a, text, req.Voice)
 		if err == nil {
@@ -269,6 +270,7 @@ func (h *Handler) transcriptions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		st.uid, st.nick, st.realm, st.attempts = a.UID, a.Nickname, realm, attempt+1
 		text, err := h.cfg.Upstream.Transcribe(r.Context(), a, fh.Filename, fh.Header.Get("Content-Type"), audio)
 		if err == nil {

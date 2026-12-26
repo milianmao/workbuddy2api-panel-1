@@ -183,6 +183,7 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
+		h.touchPresence(a.UID)
 		data, err := h.cfg.Upstream.Embeddings(r.Context(), a, bare, inputs)
 		if err == nil {
 			out, nerr := normalizeEmbeddingsResponse(data, len(inputs))

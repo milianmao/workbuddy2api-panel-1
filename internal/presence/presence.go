@@ -102,12 +102,24 @@ type Service struct {
 	// 缺省 false：禁用号不出任何存在链请求。
 	IncludeDisabled bool
 
+	// ActiveWindow 按需活跃窗口：> 0 时仅对「有在途请求（InFlight > 0）」或最近 ActiveWindow
+	// 内被 Touch 过的账号维持存在链，超时自动停链并保留设备上报标记；<= 0 时退回旧的
+	// 全池常驻模式。
+	ActiveWindow time.Duration
+
+	// Now 可选时钟注入（nil 时使用 time.Now），供单测推进虚拟时间。
+	Now func() time.Time
+
 	// settled 对应客户端的 restoreSettled：池从磁盘恢复完成后才为真。
 	// 假期间首轮按 RestoreDelay 排（客户端 5s）并摊开相位，且登出时不清上报标记。
 	settled atomic.Bool
 
-	mu      sync.Mutex
-	runners map[string]*runner
+	mu           sync.Mutex
+	runners      map[string]*runner
+	lastActive   map[string]time.Time
+	renewDeadKey map[string]string
+	runCtx       context.Context
+	closed       bool
 }
 
 // New 装配存在链。dir 是上报标记目录（与 state 文件同目录的子目录，持久化卷内）；
@@ -132,15 +144,33 @@ func New(accounts Accounts, up *upstream.Client, identity *deviceid.Identity, di
 		ReconcileInterval: defaultReconcilePeriod,
 		StartupSpread:     defaultStartupSpread,
 		runners:           map[string]*runner{},
+		lastActive:        map[string]time.Time{},
+		renewDeadKey:      map[string]string{},
 	}
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 // Run 起 reconcile 循环，ctx 取消时停掉全部链。
 func (s *Service) Run(ctx context.Context) {
+	s.mu.Lock()
+	s.runCtx = ctx
+	s.closed = false
+	s.mu.Unlock()
+
 	s.reconcile(ctx)
 	s.settled.Store(true)
 	s.onRestoreSettled()
-	log.Printf("[presence] 会话存在链已启用：%d 个账号在线上报/心跳（标记目录 %s）", s.Len(), s.dir)
+	if s.ActiveWindow > 0 {
+		log.Printf("[presence] 会话存在链已启用：按需激活（空闲 %v 停报，当前活跃 %d 个账号，标记目录 %s）", s.ActiveWindow, s.Len(), s.dir)
+	} else {
+		log.Printf("[presence] 会话存在链已启用：%d 个账号在线上报/心跳（标记目录 %s）", s.Len(), s.dir)
+	}
 
 	t := time.NewTicker(s.ReconcileInterval)
 	defer t.Stop()
@@ -155,6 +185,98 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
+// Touch 记录一次真实请求活动并按需立即启动存在链（不等待 reconcile 周期）。
+// 若该账号链已在跑，仅刷新活跃时间，不打乱既有心跳相位。
+func (s *Service) Touch(uid string) {
+	if uid == "" {
+		return
+	}
+	s.mu.Lock()
+	s.lastActive[uid] = s.now()
+	ctx := s.runCtx
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	st, ok := s.accounts.Status(uid)
+	if !ok || st.APIKey || (st.Disabled && !s.IncludeDisabled) {
+		return
+	}
+	a := s.accounts.AuthByUID(uid)
+	if a == nil {
+		return
+	}
+	s.syncAccount(ctx, uid, a, st.RenewDead)
+}
+
+func (s *Service) syncAccount(ctx context.Context, uid string, a *auth.Auth, renewDead bool) {
+	r := s.runnerFor(ctx, uid)
+	if r == nil {
+		return
+	}
+	// 停链**先于** onSession：refresh 被拒 ⇒ 停；随后 onSession 只能靠
+	// 「身份变了 / token 变了」把它拉回来（客户端同款）。反过来先 onSession
+	// 再停，会把刚换上新 token 的重登号按停链处理。
+	if renewDead {
+		r.stopUntilNextLoginFor(a)
+	}
+	r.onSession(a)
+}
+
+func (s *Service) isActive(uid string) bool {
+	if s.ActiveWindow <= 0 {
+		return true
+	}
+	if cur, ok := s.accounts.Status(uid); ok && cur.InFlight > 0 {
+		s.mu.Lock()
+		s.lastActive[uid] = s.now()
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Lock()
+	last, ok := s.lastActive[uid]
+	now := s.now()
+	s.mu.Unlock()
+	return ok && now.Sub(last) <= s.ActiveWindow
+}
+
+// evictIdle 在 tick 发包前确认仍空闲时回收指定 runner；保留设备上报标记。
+func (s *Service) evictIdle(uid string, target *runner) bool {
+	if s.ActiveWindow <= 0 {
+		return false
+	}
+	if cur, ok := s.accounts.Status(uid); ok && cur.InFlight > 0 {
+		s.mu.Lock()
+		s.lastActive[uid] = s.now()
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Lock()
+	cur, ok := s.runners[uid]
+	if !ok || cur != target {
+		s.mu.Unlock()
+		return false
+	}
+	if last, has := s.lastActive[uid]; has && s.now().Sub(last) <= s.ActiveWindow {
+		s.mu.Unlock()
+		return false
+	}
+	delete(s.runners, uid)
+	delete(s.lastActive, uid)
+	s.mu.Unlock()
+
+	if key := cur.renewDeadIdentityKey(); key != "" {
+		s.mu.Lock()
+		if _, exists := s.runners[uid]; !exists {
+			s.renewDeadKey[uid] = key
+		}
+		s.mu.Unlock()
+	}
+	cur.stop()
+	return true
+}
+
 // Len 当前存活的链数（面板观测/测试用）。
 func (s *Service) Len() int {
 	s.mu.Lock()
@@ -164,9 +286,21 @@ func (s *Service) Len() int {
 
 // reconcile 对齐客户端的 subscribeSession + onRefreshRejected：每个账号推一次会话
 // 事件，renew_dead 的号额外停链；出池/禁用/API Key 的号销毁链。
+// 按需活跃模式下仅保留在途或 ActiveWindow 内被 Touch 过的号，空闲超窗自动停链并保留上报标记。
 //
 // API Key 号没有登录态会话，心跳对它没有意义；禁用号默认不参与（见 IncludeDisabled）。
 func (s *Service) reconcile(ctx context.Context) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.runCtx == nil {
+		s.runCtx = ctx
+	}
+	s.mu.Unlock()
+
+	eligible := make(map[string]bool)
 	seen := make(map[string]bool)
 	for _, st := range s.accounts.List() {
 		if st.APIKey || (st.Disabled && !s.IncludeDisabled) {
@@ -176,56 +310,142 @@ func (s *Service) reconcile(ctx context.Context) {
 		if a == nil {
 			continue
 		}
-		seen[st.UID] = true
-		r := s.runnerFor(ctx, st.UID)
-		// 停链**先于** onSession：refresh 被拒 ⇒ 停；随后 onSession 只能靠
-		// 「身份变了 / token 变了」把它拉回来（客户端同款）。反过来先 onSession
-		// 再停，会把刚换上新 token 的重登号按停链处理。
-		if cur, ok := s.accounts.Status(st.UID); ok && cur.RenewDead {
-			r.stopUntilNextLogin()
+		eligible[st.UID] = true
+		renewDead := false
+		inFlight := 0
+		if cur, ok := s.accounts.Status(st.UID); ok {
+			renewDead = cur.RenewDead
+			inFlight = cur.InFlight
 		}
-		r.onSession(a)
+		if s.ActiveWindow > 0 {
+			now := s.now()
+			s.mu.Lock()
+			if inFlight > 0 {
+				s.lastActive[st.UID] = now
+			}
+			last, hasLast := s.lastActive[st.UID]
+			active := inFlight > 0 || (hasLast && now.Sub(last) <= s.ActiveWindow)
+			s.mu.Unlock()
+			if !active {
+				continue
+			}
+		}
+		seen[st.UID] = true
+		s.syncAccount(ctx, st.UID, a, renewDead)
 	}
+
+	type stopEntry struct {
+		uid           string
+		r             *runner
+		keepRenewDead bool
+	}
+	var toStop []stopEntry
+	now := s.now()
 	s.mu.Lock()
 	for uid, r := range s.runners {
-		if !seen[uid] {
-			r.stop()
+		if seen[uid] {
+			continue
+		}
+		if eligible[uid] && s.ActiveWindow > 0 {
+			if last, ok := s.lastActive[uid]; ok && now.Sub(last) <= s.ActiveWindow {
+				// 扫描期间并发 Touch 刚续期：跳过本次回收。
+				continue
+			}
+			toStop = append(toStop, stopEntry{uid: uid, r: r, keepRenewDead: true})
 			delete(s.runners, uid)
+			delete(s.lastActive, uid)
+			continue
+		}
+		toStop = append(toStop, stopEntry{uid: uid, r: r, keepRenewDead: false})
+		delete(s.runners, uid)
+		delete(s.lastActive, uid)
+		delete(s.renewDeadKey, uid)
+	}
+	for uid, last := range s.lastActive {
+		if seen[uid] {
+			continue
+		}
+		if !eligible[uid] || (s.ActiveWindow > 0 && now.Sub(last) > s.ActiveWindow) {
+			delete(s.lastActive, uid)
 		}
 	}
 	s.mu.Unlock()
+
+	for _, item := range toStop {
+		if item.keepRenewDead {
+			if key := item.r.renewDeadIdentityKey(); key != "" {
+				s.mu.Lock()
+				if _, exists := s.runners[item.uid]; !exists {
+					s.renewDeadKey[item.uid] = key
+				}
+				s.mu.Unlock()
+			}
+		}
+		item.r.stop()
+	}
 }
 
 // onRestoreSettled 对齐 onRestoreSettled：恢复完成那一刻，仍没有 access token 的
 // 账号清掉上报标记——下次登录必须重新上报设备。
 func (s *Service) onRestoreSettled() {
+	seen := map[string]bool{}
 	s.mu.Lock()
 	rs := make([]*runner, 0, len(s.runners))
-	for _, r := range s.runners {
+	for uid, r := range s.runners {
+		seen[uid] = true
 		rs = append(rs, r)
 	}
+	activeMode := s.ActiveWindow > 0
 	s.mu.Unlock()
 	for _, r := range rs {
 		r.onRestoreSettled()
+	}
+	if activeMode {
+		for _, st := range s.accounts.List() {
+			if seen[st.UID] {
+				continue
+			}
+			a := s.accounts.AuthByUID(st.UID)
+			if a == nil || strings.TrimSpace(a.AccessTokenValue()) == "" {
+				s.markerFor(st.UID).Clear()
+			}
+		}
 	}
 }
 
 func (s *Service) stopAll() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for uid, r := range s.runners {
+	s.closed = true
+	rs := make([]*runner, 0, len(s.runners))
+	for _, r := range s.runners {
+		rs = append(rs, r)
+	}
+	s.runners = map[string]*runner{}
+	s.mu.Unlock()
+	for _, r := range rs {
 		r.stop()
-		delete(s.runners, uid)
 	}
 }
 
 func (s *Service) runnerFor(ctx context.Context, uid string) *runner {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed || ctx == nil || ctx.Err() != nil {
+		return nil
+	}
 	if r, ok := s.runners[uid]; ok {
 		return r
 	}
 	r := &runner{svc: s, uid: uid, ctx: ctx, stopped: true}
+	if key, ok := s.renewDeadKey[uid]; ok {
+		id, at, _ := strings.Cut(key, "\x00")
+		r.identity = id
+		r.accessToken = at
+		r.stopped = true
+		r.renewStopped = true
+		r.renewLog = true
+		delete(s.renewDeadKey, uid)
+	}
 	s.runners[uid] = r
 	return r
 }
@@ -304,13 +524,14 @@ type runner struct {
 	timer       *time.Timer
 	abort       context.CancelFunc
 	gen         uint64
-	stopped     bool
-	disposed    bool
-	failures    int
-	identity    string
-	accessToken string
-	notFoundLog bool
-	renewLog    bool
+	stopped      bool
+	disposed     bool
+	renewStopped bool
+	failures     int
+	identity     string
+	accessToken  string
+	notFoundLog  bool
+	renewLog     bool
 	// lastDelay 最近一次排程的延迟（测试断言节奏用；线上不读）。
 	lastDelay time.Duration
 }
@@ -323,8 +544,12 @@ func (r *runner) onSession(a *auth.Auth) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.disposed {
+		return
+	}
 	if at == "" {
 		r.stopped = true
+		r.renewStopped = false
 		r.identity = ""
 		r.accessToken = ""
 		r.failures = 0
@@ -350,13 +575,14 @@ func (r *runner) onSession(a *auth.Auth) {
 	r.identity = id
 	r.accessToken = at
 	r.stopped = false
+	r.renewStopped = false
 	r.failures = 0
 	r.notFoundLog = false
 	r.renewLog = false
 	r.clearTimerLocked()
 	r.abortLocked()
 	d := r.svc.LoginDelay
-	if !r.svc.settled.Load() {
+	if !r.svc.settled.Load() && r.svc.ActiveWindow <= 0 {
 		// 恢复路径：全池同时起链，按 uid 摊开相位（见包注释第 2 条）。
 		d = r.svc.RestoreDelay + r.svc.stagger(r.uid)
 	}
@@ -375,15 +601,33 @@ func (r *runner) onRestoreSettled() {
 // 停链、清定时器、掐在途请求，**不清** identity/accessToken —— 所以只能靠
 // 「身份变了」或「token 变了」重新拉起，与客户端一致。
 func (r *runner) stopUntilNextLogin() {
+	r.stopUntilNextLoginFor(nil)
+}
+
+func (r *runner) stopUntilNextLoginFor(a *auth.Auth) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.identity == "" && a != nil {
+		r.identity = identityOf(a)
+		r.accessToken = strings.TrimSpace(a.AccessTokenValue())
+	}
 	r.stopped = true
+	r.renewStopped = true
 	r.clearTimerLocked()
 	r.abortLocked()
 	if !r.renewLog {
 		r.renewLog = true
 		log.Printf("INFO: [presence] %s: refresh token 已被判死，存在链停到下次登录", logfmt.UID8(r.uid))
 	}
+}
+
+func (r *runner) renewDeadIdentityKey() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.renewStopped || r.identity == "" {
+		return ""
+	}
+	return r.identity + "\x00" + r.accessToken
 }
 
 // stop 销毁这条链（账号出池/禁用/进程退出）。
@@ -408,6 +652,12 @@ func (r *runner) tick() {
 	}
 	gen := r.gen
 	r.mu.Unlock()
+
+	if !r.svc.isActive(r.uid) {
+		if r.svc.evictIdle(r.uid, r) {
+			return
+		}
+	}
 
 	a := r.svc.accounts.AuthByUID(r.uid)
 	var at, base string
