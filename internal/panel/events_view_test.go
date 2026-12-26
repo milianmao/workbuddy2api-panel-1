@@ -158,6 +158,25 @@ async function run() {
   const offHtml = d.el('eventTableBody').innerHTML;
   out.offRows = (offHtml.match(/<tr[\s>]/g) || []).length;
   out.offOnlyOff = offHtml.indexOf('pill-effort') >= 0 && offHtml.indexOf('>high<') < 0;
+
+  // SSE 已提交 200 后失败（issue #440）：结果以 outcome/ok 为准，不能因 status 200 当成功。
+  const f = makeCtx(async () => ({ entries: [
+    { time: '2026-12-26T10:00:00Z', path: '/v1/responses', model: 'wb-lite',
+      status: 200, ok: false, outcome: 'stream_error', duration_ms: 100, mode: 'stream' },
+    { time: '2026-12-26T10:01:00Z', path: '/v1/chat/completions', model: 'wb-lite',
+      status: 200, ok: true, outcome: 'success', duration_ms: 100, mode: 'stream' }
+  ] }));
+  await f.ctx.load();
+  out.sseStatsRate = f.el('evStats').innerHTML;
+  out.sseErrBadge = f.el('eventTableBody').innerHTML.indexOf('流错误') >= 0;
+  f.el('eventFilterStatus').value = 'success';
+  f.ctx.render();
+  out.sseErrNotSuccess = f.el('eventTableBody').innerHTML.indexOf('流错误') < 0;
+  f.el('eventFilterStatus').value = 'error';
+  f.ctx.render();
+  const errHtml = f.el('eventTableBody').innerHTML;
+  out.sseErrInError = errHtml.indexOf('流错误') >= 0;
+  out.errorFilterNoSuccess = errHtml.indexOf('tag-success') < 0;
   process.stdout.write(JSON.stringify(out));
 }
 run().catch(e => { console.error(e); process.exit(1); });`
@@ -197,6 +216,11 @@ run().catch(e => { console.error(e); process.exit(1); });`
 		OnRows           int     `json:"onRows"`
 		OffRows          int     `json:"offRows"`
 		OffOnlyOff       bool    `json:"offOnlyOff"`
+		SseStatsRate     string  `json:"sseStatsRate"`
+		SseErrBadge      bool    `json:"sseErrBadge"`
+		SseErrNotOk      bool    `json:"sseErrNotSuccess"`
+		SseErrInError    bool    `json:"sseErrInError"`
+		ErrFilterClean   bool    `json:"errorFilterNoSuccess"`
 	}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("bad json: %v\n%s", err, out)
@@ -257,6 +281,18 @@ run().catch(e => { console.error(e); process.exit(1); });`
 	}
 	if got.OnRows != 1 || got.OffRows != 1 || !got.OffOnlyOff {
 		t.Errorf("推理筛选：开启 1 行 / 关闭 1 行且只剩 off，实际 on=%d off=%d onlyOff=%v", got.OnRows, got.OffRows, got.OffOnlyOff)
+	}
+	if !strings.Contains(got.SseStatsRate, "请求成功率 50.0%") {
+		t.Errorf("汇总条应按 outcome 计成功率（SSE 已提交 200 后失败不能算成功），实际: %s", got.SseStatsRate)
+	}
+	if !got.SseErrBadge {
+		t.Error("SSE 已提交 200 后失败的行必须显示「流错误」徽章，不能按 status=200 显示成功")
+	}
+	if !got.SseErrNotOk {
+		t.Error("成功筛选不能纳入 ok=false / outcome=stream_error 的事件（issue #440）")
+	}
+	if !got.SseErrInError || !got.ErrFilterClean {
+		t.Errorf("错误筛选应只剩失败事件：含流错误=%v 无成功徽章=%v", got.SseErrInError, got.ErrFilterClean)
 	}
 }
 

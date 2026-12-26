@@ -351,8 +351,12 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 	if ls.Site != "" && ls.Site != site.ID {
 		fatal("site mismatch: state file site=%q, command site=%q（url 与 poll 需同一站点）", ls.Site, site.ID)
 	}
-	// auth/token 真机是唯一不带 x-domain 的端点（只有公共头 + 五个 x-no-*）。
-	tokenH := withExtra(commonHeaders(site), site.HeadersForToken())
+	// auth/token 真机是唯一不带 x-domain 的端点（只有公共头 + 五个 x-no-*）；配置了设备令牌时一并携带。
+	tokenExtra := site.HeadersForToken()
+	if tok := loginDeviceToken(); tok != "" {
+		tokenExtra["X-Device-Token"] = tok
+	}
+	tokenH := withExtra(commonHeaders(site), tokenExtra)
 	// handlePollLogin (oauth.go:108-162)：auth/token 是权威登录状态端点，
 	// pending 时业务码 11217，完成时 code=0 + token bundle
 	tokRaw, status, errTok := doJSON(client, http.MethodGet, site.API+"/v2/plugin/auth/token?state="+ls.State, tokenH, nil)

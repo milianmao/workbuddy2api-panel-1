@@ -81,27 +81,32 @@ func TestDeviceTokenNotInjected_WhenEmpty(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFromConfigOrFile_Overrides 优先级：auth > config > 文件。
+// TestDeviceTokenFromConfigOrFile_Overrides 优先级：配置了 DeviceTokenFile 且可读时文件优先
+// （外部供给器刷新，最新）；未配置/读不到才回落 auth > config（issue #438）。
 func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
 	if err := os.WriteFile(fp, []byte("tok-from-file\n"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
+	missing := filepath.Join(dir, "missing_device_token")
 
 	cases := []struct {
 		name string
 		auth string
 		cfg  string
+		file string
 		want string
 	}{
-		{"auth_over_config", "tok-auth", "tok-config", "tok-auth"},
-		{"config_when_auth_empty", "", "tok-config", "tok-config"},
-		{"file_when_auth_and_config_empty", "", "", "tok-from-file"},
+		{"file_over_auth", "tok-auth", "tok-config", fp, "tok-from-file"},
+		{"file_fallback_when_missing", "tok-auth", "tok-config", missing, "tok-auth"},
+		{"auth_over_config", "tok-auth", "tok-config", "", "tok-auth"},
+		{"config_when_auth_empty", "", "tok-config", "", "tok-config"},
+		{"file_when_auth_and_config_empty", "", "", fp, "tok-from-file"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			save := resetDeviceTokenFileCache(fp)
+			save := resetDeviceTokenFileCache(tc.file)
 			defer save()
 			a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: tc.auth}
 			var got string
@@ -117,7 +122,7 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 				ChatBaseCN:      srv.URL,
 				BillingBaseCN:   srv.URL,
 				DeviceToken:     tc.cfg,
-				DeviceTokenFile: fp,
+				DeviceTokenFile: tc.file,
 			}
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/chat/completions", nil)
 			c.ChatHeaders(req, a, "", ChatMeta{})
