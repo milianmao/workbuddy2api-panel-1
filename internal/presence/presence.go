@@ -107,6 +107,12 @@ type Service struct {
 	// 全池常驻模式。
 	ActiveWindow time.Duration
 
+	// WakeDelay 按需活跃模式下 Touch 唤醒后首轮 report/heartbeat 的延迟（缺省 0 = 立即异步发出）。
+	WakeDelay time.Duration
+
+	// IdentityFor 按账号解析设备身份（nil 时回退 s.identity）。
+	IdentityFor func(uid string) *deviceid.Identity
+
 	// Now 可选时钟注入（nil 时使用 time.Now），供单测推进虚拟时间。
 	Now func() time.Time
 
@@ -147,6 +153,15 @@ func New(accounts Accounts, up *upstream.Client, identity *deviceid.Identity, di
 		lastActive:        map[string]time.Time{},
 		renewDeadKey:      map[string]string{},
 	}
+}
+
+func (s *Service) identityFor(uid string) *deviceid.Identity {
+	if s.IdentityFor != nil {
+		if id := s.IdentityFor(uid); id != nil {
+			return id
+		}
+	}
+	return s.identity
 }
 
 func (s *Service) now() time.Time {
@@ -582,7 +597,9 @@ func (r *runner) onSession(a *auth.Auth) {
 	r.clearTimerLocked()
 	r.abortLocked()
 	d := r.svc.LoginDelay
-	if !r.svc.settled.Load() && r.svc.ActiveWindow <= 0 {
+	if r.svc.ActiveWindow > 0 {
+		d = r.svc.WakeDelay
+	} else if !r.svc.settled.Load() {
 		// 恢复路径：全池同时起链，按 uid 摊开相位（见包注释第 2 条）。
 		d = r.svc.RestoreDelay + r.svc.stagger(r.uid)
 	}
@@ -730,7 +747,8 @@ func (r *runner) tick() {
 // 指纹与设备头同源（同一个 *deviceid.Identity）：设备 id 取不到时两者一起缺席，
 // 标记也不会写——不会出现「头里没有设备 id、标记却记了已上报」的半截状态。
 func (r *runner) reportIfNeeded(ctx context.Context, a *auth.Auth) {
-	fp := r.svc.identity.Fingerprint(a.UID, a.EnterpriseID)
+	id := r.svc.identityFor(r.uid)
+	fp := id.Fingerprint(a.UID, a.EnterpriseID)
 	if fp == "" {
 		return
 	}
@@ -738,7 +756,7 @@ func (r *runner) reportIfNeeded(ctx context.Context, a *auth.Auth) {
 	if m.Has(fp) {
 		return
 	}
-	resp, err := r.svc.up.PresencePost(ctx, a, upstream.PresenceReportPath, r.svc.identity.ReportHeaders())
+	resp, err := r.svc.up.PresencePost(ctx, a, upstream.PresenceReportPath, id.ReportHeaders())
 	// 非 2xx 在 axios 侧抛错 ⇒ 走不到 reportAccepted，也就不落标记。
 	if err != nil || !resp.OK() || !resp.ReportAccepted() {
 		return

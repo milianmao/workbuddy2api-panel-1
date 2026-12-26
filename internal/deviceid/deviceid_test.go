@@ -402,3 +402,26 @@ func TestIsReportPath(t *testing.T) {
 		}
 	}
 }
+
+// TestStaticIdentity Static 身份不读取环境变量、磁盘或宿主 hostname。
+func TestStaticIdentity(t *testing.T) {
+	t.Setenv(EnvDeviceID, "env-override-id")
+	t.Setenv(EnvDeviceName, "env-host")
+
+	id := Static("AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", "DESKTOP-7K4M9QP.local")
+	if got := id.ID(); got != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" {
+		t.Fatalf("Static.ID()=%q", got)
+	}
+	if got := id.Name(); got != "DESKTOP-7K4M9QP" {
+		t.Fatalf("Static.Name()=%q", got)
+	}
+	hdr := id.ReportHeaders()
+	if hdr[HeaderDeviceID] != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" ||
+		hdr[HeaderChannelDeviceID] != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" ||
+		hdr[HeaderDeviceName] != "DESKTOP-7K4M9QP" {
+		t.Fatalf("unexpected headers: %+v", hdr)
+	}
+	if got := id.Fingerprint("u-1", "e-1"); got != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\x1fDESKTOP-7K4M9QP\x1fu-1\x1fe-1" {
+		t.Fatalf("unexpected fingerprint: %q", got)
+	}
+}

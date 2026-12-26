@@ -60,9 +60,20 @@ type Identity struct {
 	// HardwareID 硬件 id 读取器（测试注入点）；nil → 平台实现 hardwareMachineID()。
 	HardwareID func() string
 
-	mu   sync.Mutex
-	id   string
-	name string
+	mu     sync.Mutex
+	static bool
+	id     string
+	name   string
+}
+
+// Static 构造固定不变的设备身份（按账号派生的虚拟设备用）。
+// 返回的 Identity 永不读取环境变量、磁盘或宿主 hostname。
+func Static(id, name string) *Identity {
+	return &Identity{
+		static: true,
+		id:     strings.ToLower(strings.TrimSpace(id)),
+		name:   stripLocalSuffix(strings.TrimSpace(name)),
+	}
 }
 
 // defaultIdentity 进程级默认身份（loginsite / presence 共用，保证同一进程只上报一个设备）。
@@ -82,7 +93,7 @@ func SetDefaultConfigDir(dir string) { defaultIdentity.ConfigDir = dir }
 func (i *Identity) ID() string {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.id != "" {
+	if i.static || i.id != "" {
 		return i.id
 	}
 	i.id = i.resolveID()
@@ -93,7 +104,7 @@ func (i *Identity) ID() string {
 func (i *Identity) Name() string {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.name != "" {
+	if i.static || i.name != "" {
 		return i.name
 	}
 	i.name = resolveFriendlyName()

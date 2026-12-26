@@ -833,6 +833,7 @@ func newActiveFixture(t *testing.T, window time.Duration) (*fixture, *fakeClock)
 	f := newFixture(t)
 	clk := newFakeClock()
 	f.svc.ActiveWindow = window
+	f.svc.WakeDelay = time.Hour // 同步驱动测试禁止后台定时器抢跑
 	f.svc.Now = clk.Now
 	return f, clk
 }
@@ -1025,5 +1026,67 @@ func TestTouchAfterStopAllDoesNotLeak(t *testing.T) {
 	f.svc.Touch(f.uid)
 	if got := f.svc.Len(); got != 0 {
 		t.Fatalf("stopAll 后 Touch 不得新建 runner，Len=%d", got)
+	}
+}
+
+// TestPerAccountIdentityFor 不同账号按 IdentityFor 发送各自独立的设备 ID 与设备名。
+func TestPerAccountIdentityFor(t *testing.T) {
+	f := newFixture(t)
+	u2 := &auth.Auth{UID: "u-2", EnterpriseID: testEnt, AccessToken: "at-2", Domain: "www.workbuddy.cn"}
+	f.acc.put(u2, pool.Status{})
+	f.svc.IdentityFor = func(uid string) *deviceid.Identity {
+		if uid == "u-1" {
+			return deviceid.Static("11111111-1111-4111-8111-111111111111", "DESKTOP-AAAAAAA")
+		}
+		return deviceid.Static("22222222-2222-4222-8222-222222222222", "DESKTOP-BBBBBBB")
+	}
+
+	r1 := f.svc.runnerFor(context.Background(), "u-1")
+	r1.onSession(f.acc.auth("u-1"))
+	takeDelay(t, r1)
+	tickAndDelay(t, r1)
+
+	r2 := f.svc.runnerFor(context.Background(), "u-2")
+	r2.onSession(f.acc.auth("u-2"))
+	takeDelay(t, r2)
+	tickAndDelay(t, r2)
+
+	f.rec.mu.Lock()
+	defer f.rec.mu.Unlock()
+	var ids, names []string
+	for _, h := range f.rec.hits {
+		if h.path == upstream.PresenceReportPath {
+			ids = append(ids, h.header.Get(deviceid.HeaderDeviceID))
+			names = append(names, h.header.Get(deviceid.HeaderDeviceName))
+		}
+	}
+	if len(ids) != 2 || ids[0] == ids[1] || names[0] == names[1] {
+		t.Fatalf("期望两账号设备头互不相同，ids=%v names=%v", ids, names)
+	}
+	if ids[0] != "11111111-1111-4111-8111-111111111111" || names[0] != "DESKTOP-AAAAAAA" {
+		t.Fatalf("u-1 设备头错误: %v %v", ids[0], names[0])
+	}
+	if ids[1] != "22222222-2222-4222-8222-222222222222" || names[1] != "DESKTOP-BBBBBBB" {
+		t.Fatalf("u-2 设备头错误: %v %v", ids[1], names[1])
+	}
+}
+
+// TestActiveWindowWakeDelayDefaultZero 默认 WakeDelay=0 时 Touch 无需手动 tick 即自动发出 report+heartbeat。
+func TestActiveWindowWakeDelayDefaultZero(t *testing.T) {
+	f := newFixture(t)
+	clk := newFakeClock()
+	f.svc.ActiveWindow = 5 * time.Minute
+	f.svc.Now = clk.Now
+	f.svc.LoginDelay = time.Hour // 确认按需模式走的是 WakeDelay(0) 而非 LoginDelay
+
+	f.svc.reconcile(context.Background())
+	f.svc.Touch(f.uid)
+
+	waitFor(t, func() bool {
+		return f.rec.count(upstream.PresenceReportPath) == 1 &&
+			f.rec.count(upstream.PresenceHeartbeatPath) == 1
+	})
+	if r := f.svc.runnerFor(context.Background(), f.uid); r != nil {
+		takeDelay(t, r)
 	}
 }

@@ -33,6 +33,7 @@ import (
 
 	auth2 "github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
+	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 // 上游常量：站点表与 UA 统一来自 internal/loginsite（官方口径唯一来源）。
@@ -306,14 +307,23 @@ func loginDeviceNonce() string {
 //
 // 真机为 `v3:<base64…>`，由桌面端 qimei 组件本地生成，无法从 machineId 推导。
 // 取不到就返回空串（调用方据此不发该头）——伪造比缺失更容易被判成非客户端。
-// 来源：CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量，或 CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE。
+// 来源：CODEBUDDY_LOGIN_DEVICE_TOKEN / CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE，
+// 回退复用 WB2A_DEVICE_TOKEN / WB2A_DEVICE_TOKEN_FILE（文件上限 4KB）。
 func loginDeviceToken() string {
-	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); v != "" {
-		return v
+	for _, env := range []string{"CODEBUDDY_LOGIN_DEVICE_TOKEN", "WB2A_DEVICE_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			return v
+		}
 	}
-	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
-		if b, err := os.ReadFile(p); err == nil {
-			return strings.TrimSpace(string(b))
+	for _, env := range []string{"CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "WB2A_DEVICE_TOKEN_FILE"} {
+		if p := strings.TrimSpace(os.Getenv(env)); p != "" {
+			if info, err := os.Stat(p); err == nil && info.Size() <= int64(upstream.DeviceTokenFileMaxLen) {
+				if b, err := os.ReadFile(p); err == nil && len(b) <= upstream.DeviceTokenFileMaxLen {
+					if tok := strings.TrimSpace(string(b)); tok != "" {
+						return tok
+					}
+				}
+			}
 		}
 	}
 	return ""

@@ -180,7 +180,7 @@ func main() {
 	// 单看格式就能判掉。现改为按账号向 snowflake 签发一枚、落盘复用；签发在后台进行，
 	// 拿不到就省略该字段（桌面端 SDK 失败时同款行为），登录与上报都不因此阻塞。
 	qimeiStore := qimei.NewStore(stateSibling(cfg.StateFile, "device"))
-	qimeiStore.Prime(cnUIDs(auths)...)
+	qimeiStore.LoadCached(cnUIDs(auths)...)
 
 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
@@ -343,6 +343,11 @@ func main() {
 	// proxy_unavailable），跳过它、让请求落到别的号上——否则一次节点故障会被放大成
 	// 一片 503，且会话粘性会把同一个号钉死到会话结束。
 	p.SetEgressReady(proxySvc.EgressReady)
+	// qimei 现场签发经账号代理出口，避免批导新 CN 号时从宿主机直连并发请求 snowflake。
+	qimeiHTTP := &http.Client{Timeout: 15 * time.Second, Transport: upstream.NewTransport()}
+	qimeiStore.SetDoer(func(uid string, req *http.Request) (*http.Response, error) {
+		return proxySvc.Do(qimeiHTTP, req, uid, "cn", "qimei:"+uid)
+	})
 
 	nodeBridge, bridgeErr := nodebridge.Load(stateSibling(cfg.StateFile, "proxies.json"))
 	if bridgeErr != nil {
@@ -833,6 +838,10 @@ func main() {
 	pres := presence.New(p, up, deviceid.Default(), stateSibling(cfg.StateFile, "presence"))
 	pres.IncludeDisabled = cfg.Schedule.IncludeDisabledInTasks
 	pres.ActiveWindow = cfg.PresenceActiveWindowDur
+	pres.IdentityFor = func(uid string) *deviceid.Identity {
+		prof := qimei.ProfileFor(uid)
+		return deviceid.Static(prof.MachineID, prof.DeviceName)
+	}
 	gw = server.NewHandler(server.Config{
 		Pool:              p,
 		Upstream:          up,
@@ -921,6 +930,7 @@ func main() {
 		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		proxySvc.CheckAll(probeCtx)
 		cancel()
+		qimeiStore.PrimeContext(ctx, cnUIDs(auths)...)
 		go warmModelRates(ctx, up, p)
 		proxySvc.Run(proxyCtx)
 	}()

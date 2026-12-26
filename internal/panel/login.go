@@ -311,15 +311,29 @@ func loginDeviceNonce() string {
 // 取值来源（按优先级）：
 //
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量
-//	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出）
+//	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出，上限 4KB）
 func loginDeviceToken() string {
 	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); v != "" {
 		return v
 	}
 	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
-		if b, err := os.ReadFile(p); err == nil {
-			return strings.TrimSpace(string(b))
+		if info, err := os.Stat(p); err == nil && info.Size() <= int64(upstream.DeviceTokenFileMaxLen) {
+			if b, err := os.ReadFile(p); err == nil && len(b) <= upstream.DeviceTokenFileMaxLen {
+				return strings.TrimSpace(string(b))
+			}
 		}
+	}
+	return ""
+}
+
+// loginDeviceTokenForStart 登录第一步 auth/state 使用的 X-Device-Token。
+// 优先采用专用登录环境变量，未设置时复用网关 upstream.device_token / device_token_file（4KB + mtime 热读）。
+func (p *Panel) loginDeviceTokenForStart() string {
+	if tok := loginDeviceToken(); tok != "" {
+		return tok
+	}
+	if p != nil && p.cfg.Upstream != nil {
+		return p.cfg.Upstream.ResolveDeviceToken(nil)
 	}
 	return ""
 }
@@ -527,7 +541,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 五个 x-no-*。
-	data, status, err := doJSON(route, r.Context(), http.MethodPost, epState, stateHeaders(site, loginDeviceToken()), bytes.NewReader([]byte("{}")), site)
+	data, status, err := doJSON(route, r.Context(), http.MethodPost, epState, stateHeaders(site, p.loginDeviceTokenForStart()), bytes.NewReader([]byte("{}")), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return

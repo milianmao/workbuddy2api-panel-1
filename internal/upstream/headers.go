@@ -371,6 +371,11 @@ func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 	return ""
 }
 
+// ResolveDeviceToken 解析指定账号（或 nil 表示全局/文件兜底）的 X-Device-Token 取值。
+func (c *Client) ResolveDeviceToken(a *auth.Auth) string {
+	return c.resolveDeviceToken(a)
+}
+
 // injectDeviceToken 在 req 注入 X-Device-Token 头（仅当取到非空 token）。
 func (c *Client) injectDeviceToken(req *http.Request, a *auth.Auth) {
 	if tok := c.resolveDeviceToken(a); tok != "" {

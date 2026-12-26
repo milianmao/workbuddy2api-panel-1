@@ -101,6 +101,9 @@ type Profile struct {
 	// 桌面端取的是 OS 的 MachineGuid（machine-uuid.js 的 winUuid），与 snowflake
 	// 的 GUID 是两个不同的值 —— 真机上它们不相等，这里 likewise 不复用 GUID。
 	MachineID string
+	// DeviceName Windows 默认风格机器名（DESKTOP-XXXXXXX），与 MachineID 同源按 uid
+	// 确定性派生，供存在链设备上报头 X-Device-Name 使用，避免暴露容器随机 hostname。
+	DeviceName string
 }
 
 // 网卡 OUI 与适配器名成对出现，避免「Intel 的 MAC 配 Realtek 的网卡名」这种自相矛盾。
@@ -180,10 +183,23 @@ func ProfileFor(uid string) Profile {
 		OS:        os,
 		OSBuild:   "10.0." + level,
 		DiskBrand: disk,
-		Serial:    hex.EncodeToString(sum[16:32]),
-		GUID:      strings.ToUpper(hex.EncodeToString(guidSum[:16])),
-		MachineID: machineUUIDFor(uid),
+		Serial:     hex.EncodeToString(sum[16:32]),
+		GUID:       strings.ToUpper(hex.EncodeToString(guidSum[:16])),
+		MachineID:  machineUUIDFor(uid),
+		DeviceName: deviceNameFor(uid),
 	}
+}
+
+// deviceNameFor 由 uid 派生标准 Windows 10/11 默认机器名（DESKTOP-XXXXXXX）。
+// 确定性派生保证一号一名、容器重建不漂移。
+func deviceNameFor(uid string) string {
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte("device-name:" + uid))
+	var buf [7]byte
+	for i := range buf {
+		buf[i] = alphabet[int(sum[i])%len(alphabet)]
+	}
+	return "DESKTOP-" + string(buf[:])
 }
 
 // machineUUIDFor 由 uid 派生一枚 **v4 形状** 的机器 UUID（8-4-4-4-12，小写）。
@@ -335,6 +351,14 @@ func randHex(n int) string {
 
 // mint 向 snowflake 申请一枚 qimei36。hc 为 nil 时用默认 client。
 func mint(ctx context.Context, p Profile, hc *http.Client) (string, error) {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	return mintWithDo(ctx, p, hc.Do)
+}
+
+// mintWithDo 通过可注入的请求执行器向 snowflake 申请一枚 qimei36（支持按账号走代理池）。
+func mintWithDo(ctx context.Context, p Profile, do func(*http.Request) (*http.Response, error)) (string, error) {
 	key := make([]byte, 16)
 	iv := make([]byte, 16)
 	nonce := make([]byte, 8)
@@ -370,10 +394,10 @@ func mint(ctx context.Context, p Profile, hc *http.Client) (string, error) {
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Connection", "close")
 
-	if hc == nil {
-		hc = http.DefaultClient
+	if do == nil {
+		do = http.DefaultClient.Do
 	}
-	resp, err := hc.Do(req)
+	resp, err := do(req)
 	if err != nil {
 		return "", err
 	}

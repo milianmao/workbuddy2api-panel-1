@@ -30,9 +30,15 @@ type Store struct {
 	dir string
 	hc  *http.Client
 
+	// PrimeConcurrency 控制后台预热并发度（<=0 默认 2），避免宿主机/代理出口瞬时齐射。
+	PrimeConcurrency int
+	// PrimeDelay 控制后台预热单个 worker 两次签发之间的间隔（<0 视作 0）。
+	PrimeDelay time.Duration
+
 	mu       sync.Mutex
 	mem      map[string]string
 	inflight map[string]bool
+	doForUID func(uid string, req *http.Request) (*http.Response, error)
 
 	// mintFn 签发实现（测试注入点）；nil → 走 snowflake。
 	mintFn func(ctx context.Context, uid string) (string, error)
@@ -43,10 +49,23 @@ type Store struct {
 // NewStore 建一个缓存，dir 是存放目录（面板传 state 同目录下的 device/）。
 func NewStore(dir string) *Store {
 	return &Store{
-		dir: dir,
-		hc:  &http.Client{Timeout: 15 * time.Second},
-		mem: map[string]string{},
+		dir:              dir,
+		hc:               &http.Client{Timeout: 15 * time.Second},
+		PrimeConcurrency: 2,
+		PrimeDelay:       300 * time.Millisecond,
+		mem:              map[string]string{},
 	}
+}
+
+// SetDoer 注入按账号执行的 HTTP 发送函数（如经代理池按 uid 选出口）。
+// 传 nil 回退到 Store 自带默认直连 client。
+func (s *Store) SetDoer(fn func(uid string, req *http.Request) (*http.Response, error)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.doForUID = fn
+	s.mu.Unlock()
 }
 
 // record 落盘格式。uid 一并存下，文件名是 uid 的哈希，读回来能核对有没有串号。
@@ -117,9 +136,17 @@ func (s *Store) Mint(ctx context.Context, uid string) (string, error) {
 	if s == nil || uid == "" {
 		return "", errors.New("qimei: 空 uid")
 	}
+	s.mu.Lock()
 	mintFn := s.mintFn
+	doFn := s.doForUID
+	s.mu.Unlock()
 	if mintFn == nil {
 		mintFn = func(ctx context.Context, uid string) (string, error) {
+			if doFn != nil {
+				return mintWithDo(ctx, ProfileFor(uid), func(req *http.Request) (*http.Response, error) {
+					return doFn(uid, req)
+				})
+			}
 			return mint(ctx, ProfileFor(uid), s.hc)
 		}
 	}
@@ -175,9 +202,8 @@ func (s *Store) Seed(uid, qimei36 string) error {
 	return nil
 }
 
-// Prime 启动时预热：把已签发的读进内存，没签发的丢后台签发。
-// 不阻塞返回 —— 装配阶段不该等 snowflake。
-func (s *Store) Prime(uids ...string) {
+// LoadCached 同步加载磁盘上已缓存的 qimei36 到内存，不发起任何网络请求。
+func (s *Store) LoadCached(uids ...string) {
 	if s == nil {
 		return
 	}
@@ -195,15 +221,109 @@ func (s *Store) Prime(uids ...string) {
 			s.mu.Lock()
 			s.mem[uid] = q
 			s.mu.Unlock()
+		}
+	}
+}
+
+// Prime 启动时预热：把已签发的读进内存，没签发的受控后台签发。
+// 不阻塞返回 —— 装配阶段不该等 snowflake。
+func (s *Store) Prime(uids ...string) {
+	s.PrimeContext(context.Background(), uids...)
+}
+
+// PrimeContext 同步读入已缓存项，并对未命中的 uid 按有界并发与固定间隔在后台签发。
+// ctx 取消后停止领取新任务并取消在途签发。
+func (s *Store) PrimeContext(ctx context.Context, uids ...string) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	seen := make(map[string]bool, len(uids))
+	var missing []string
+	for _, uid := range uids {
+		if uid == "" || seen[uid] {
 			continue
 		}
-		go func(uid string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, err := s.Mint(ctx, uid); err != nil {
-				s.logf("WARN: qimei: 账号 %s 预热签发失败：%v", uid, err)
+		seen[uid] = true
+		s.mu.Lock()
+		_, have := s.mem[uid]
+		s.mu.Unlock()
+		if have {
+			continue
+		}
+		if q := s.load(uid); q != "" {
+			s.mu.Lock()
+			s.mem[uid] = q
+			s.mu.Unlock()
+			continue
+		}
+		missing = append(missing, uid)
+	}
+	if len(missing) == 0 || ctx.Err() != nil {
+		return
+	}
+	workers := s.PrimeConcurrency
+	if workers <= 0 {
+		workers = 2
+	}
+	if workers > len(missing) {
+		workers = len(missing)
+	}
+	delay := s.PrimeDelay
+	if delay < 0 {
+		delay = 0
+	}
+	jobs := make(chan string, len(missing))
+	for _, uid := range missing {
+		jobs <- uid
+	}
+	close(jobs)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				uid, ok := <-jobs
+				if !ok {
+					return
+				}
+				s.mu.Lock()
+				_, have := s.mem[uid]
+				if s.inflight == nil {
+					s.inflight = map[string]bool{}
+				}
+				busy := s.inflight[uid]
+				if !have && !busy {
+					s.inflight[uid] = true
+				}
+				s.mu.Unlock()
+				if have || busy {
+					continue
+				}
+				reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				_, err := s.Mint(reqCtx, uid)
+				cancel()
+				s.mu.Lock()
+				delete(s.inflight, uid)
+				s.mu.Unlock()
+				if err != nil && ctx.Err() == nil {
+					s.logf("WARN: qimei: 账号 %s 预热签发失败：%v", uid, err)
+				}
+				if delay > 0 && ctx.Err() == nil {
+					t := time.NewTimer(delay)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return
+					case <-t.C:
+					}
+				}
 			}
-		}(uid)
+		}()
 	}
 }
 

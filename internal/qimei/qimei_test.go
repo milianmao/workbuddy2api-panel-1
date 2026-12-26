@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -258,10 +261,15 @@ func TestProfileForStable(t *testing.T) {
 	if strings.ReplaceAll(p1.MachineID, "-", "") == strings.ToLower(p1.GUID) {
 		t.Errorf("MachineID 与 snowflake GUID 撞成同一个值: %s", p1.MachineID)
 	}
+	deviceNameRe := regexp.MustCompile(`^DESKTOP-[A-Z0-9]{7}$`)
+	if !deviceNameRe.MatchString(p1.DeviceName) {
+		t.Errorf("DeviceName %q 不符合 DESKTOP-XXXXXXX 形状", p1.DeviceName)
+	}
 
 	// 不同 uid 必须给出不同设备（否则两个号共用一台机器，比 hash 更显眼）。
 	seen := map[string]string{}
 	seenMachine := map[string]string{}
+	seenName := map[string]string{}
 	for _, u := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		p := ProfileFor(u)
 		if prev, dup := seen[p.MAC]; dup {
@@ -272,6 +280,10 @@ func TestProfileForStable(t *testing.T) {
 			t.Errorf("uid %s 与 %s 撞到同一 MachineID %s", u, prev, p.MachineID)
 		}
 		seenMachine[p.MachineID] = u
+		if prev, dup := seenName[p.DeviceName]; dup {
+			t.Errorf("uid %s 与 %s 撞到同一 DeviceName %s", u, prev, p.DeviceName)
+		}
+		seenName[p.DeviceName] = u
 	}
 }
 
@@ -416,5 +428,77 @@ func TestGetDedupesInflight(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 1 {
 		t.Errorf("签发次数 = %d want 1", calls)
+	}
+}
+
+// TestStoreSetDoerAndPrimeBounded 验证 SetDoer 路由调用、LoadCached 不触发签发、
+// PrimeContext 并发不超过上限且取消 ctx 可立即中止。
+func TestStoreSetDoerAndPrimeBounded(t *testing.T) {
+	dir := t.TempDir()
+	// 预置一个已缓存的账号，确保 LoadCached 仅读盘不发网。
+	seed := NewStore(dir)
+	if err := seed.Seed("u-cached", mintedSample); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+
+	s := NewStore(dir)
+	var doerCalls atomic.Int32
+	s.SetDoer(func(uid string, req *http.Request) (*http.Response, error) {
+		doerCalls.Add(1)
+		return nil, errors.New("proxy-intercepted:" + uid)
+	})
+	s.LoadCached("u-cached", "u-missing")
+	if got := s.Get("u-cached"); got != mintedSample {
+		t.Fatalf("LoadCached 未加载缓存值: got=%q", got)
+	}
+	if _, err := s.Mint(t.Context(), "u-proxy"); err == nil || !strings.Contains(err.Error(), "proxy-intercepted:u-proxy") {
+		t.Fatalf("SetDoer 未生效: err=%v", err)
+	}
+	if doerCalls.Load() != 1 {
+		t.Fatalf("doer 调用次数=%d want 1", doerCalls.Load())
+	}
+
+	// 验证 PrimeContext 并发上限为 2，且取消后不再领取新任务。
+	p := NewStore(t.TempDir())
+	p.PrimeConcurrency = 2
+	p.PrimeDelay = 0
+	var active, maxActive atomic.Int32
+	var started atomic.Int32
+	release := make(chan struct{})
+	p.mintFn = func(ctx context.Context, uid string) (string, error) {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+		started.Add(1)
+		select {
+		case <-release:
+			return mintedSample, nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.PrimeContext(ctx, "u1", "u2", "u3", "u4", "u5", "u1")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && started.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := maxActive.Load(); got != 2 {
+		close(release)
+		cancel()
+		t.Fatalf("PrimeContext 最大并发=%d want 2", got)
+	}
+	cancel()
+	close(release)
+	time.Sleep(25 * time.Millisecond)
+	if got := started.Load(); got > 2 {
+		t.Fatalf("ctx 取消后仍启动了新任务: started=%d", got)
 	}
 }
