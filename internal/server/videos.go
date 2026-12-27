@@ -486,17 +486,26 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	}
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < videoAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, videoCostEstimate(req))
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, bare, realm, videoCostEstimate(req))
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
 
 		data, err := h.cfg.Upstream.VideoGenerations(a, json.RawMessage(out))
+		release()
+		release = nil
 		if err != nil {
 			lastErr = err
 			if proxypool.IsError(err) {

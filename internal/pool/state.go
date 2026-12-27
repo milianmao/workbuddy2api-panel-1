@@ -638,6 +638,36 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	return e.a
 }
 
+// PickAndAcquireByUIDForModelRealm 原子校验指定账号（含域匹配、模型健康、同域单账号互斥与积分保底）
+// 并占用一个在途名额。realm 不符在占槽前直接返回 nil，避免任何名额泄漏。
+func (p *Pool) PickAndAcquireByUIDForModelRealm(uid, model, realm string) *auth.Auth {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return nil
+	}
+	if realm != "" && e.a.Realm() != realm {
+		return nil
+	}
+	now := time.Now()
+	if !p.selectable(e, now, model, true) {
+		return nil
+	}
+	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
+		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
+			logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
+		return nil
+	}
+	if !p.acquireEntryLocked(e) {
+		return nil
+	}
+	e.lastUsed = now
+	p.pickSeq++
+	e.usedSeq = p.pickSeq
+	return e.a
+}
+
 // PickByUID 若 uid 当前 healthy 且未占满在途名额，返回其凭证（记录 lastUsed 防撞号）；
 // 否则返回 nil。供会话粘性路由命中校验与直取使用。
 func (p *Pool) PickByUID(uid string) *auth.Auth {
@@ -916,6 +946,13 @@ func (p *Pool) dailyCapped(e *entry, now time.Time) bool {
 // （dailyCapped，免费档不豁免）/ 本仓每号每日限额（dailyQuotaBlocked，支持单号覆盖）。
 // 选号入口统一走这里，「不可选」的 policy 只此一处。
 func (p *Pool) selectable(e *entry, now time.Time, model string, continuation bool) bool {
+	if p.singleActiveBlockedLocked(e) {
+		return false
+	}
+	return p.selectableWithoutSingleActive(e, now, model, continuation)
+}
+
+func (p *Pool) selectableWithoutSingleActive(e *entry, now time.Time, model string, continuation bool) bool {
 	if p.inFlightFull(e) || p.reserveBlocked(e, p.modelFreeOf(e, model), continuation) {
 		return false
 	}
@@ -987,24 +1024,57 @@ func (p *Pool) ServableForRealm(realm string) bool {
 // 只看 in-flight：health 成立与否由 healthyForModel 判（已含 disabled/paused/手动停牌/
 // 模型冷却）。积分保底/保留积分挡住的号返回 false —— 等下去不会变好，不该让请求干耗。
 func (p *Pool) SlotWaitForRealm(model, realm string) bool {
+	return p.SlotWaitForRealmExcluding(nil, model, realm)
+}
+
+// SlotWaitForRealmExcluding 与 SlotWaitForRealm 同口径，但跳过 skip 中已尝试/已排除的账号，
+// 且在开启 single_active_account 时把「健康且未被其他硬判据拦下、只是被同域活跃号挡住」
+// 计入等待；一旦发现任何账号此刻既未满额也未被单账号互斥挡住，立刻返回 false 唤醒等待方。
+func (p *Pool) SlotWaitForRealmExcluding(skip map[string]bool, model, realm string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
-	for _, e := range p.byUID {
+	activeSnap := p.activeByRealmLocked()
+	expiringDays := 0
+	if p.expiringFirstEnabled {
+		expiringDays = clampExpiringFirstDays(p.expiringFirstDays)
+	}
+	waiting := false
+	for uid, e := range p.byUID {
+		if skip != nil && skip[uid] {
+			continue
+		}
 		if realm != "" && e.a.Realm() != realm {
 			continue
 		}
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.dailyCapped(e, now) {
+		if p.dailyCapped(e, now) || p.dailyQuotaBlocked(e, now) {
 			continue // 满额要等到次日 0 点，等名额不会变好（同 reserveBlocked 口径）
 		}
-		if p.inFlightFull(e) && !p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
-			return true
+		expiringBypass := false
+		if expiringDays > 0 && e.exactCredits() > 0 {
+			_, expiringBypass = expiringDeadlineWithin(e, now, expiringDays)
 		}
+		if !expiringBypass {
+			if p.reserveBlocked(e, p.modelFreeOf(e, model), false) ||
+				p.floorBlockedForRealmModel(e, model, realm, now) {
+				continue
+			}
+		}
+		if p.egressReady != nil && !p.egressReady(uid, e.a.Realm()) {
+			continue
+		}
+		if p.exclusiveBlockedForRealmModel(e, model, realm) {
+			continue
+		}
+		if !p.inFlightFull(e) && !blockedByActiveSnapshot(activeSnap, e.a.Realm(), uid) {
+			return false
+		}
+		waiting = true
 	}
-	return false
+	return waiting
 }
 
 // List 返回所有账号状态（按 UID 排序，稳定输出）。

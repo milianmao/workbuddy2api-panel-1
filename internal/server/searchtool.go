@@ -302,16 +302,25 @@ func anySlice(v any) []any {
 func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byte) (map[string]any, error) {
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for i := 0; i < webSearchPickTries; i++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
+		a, rel := h.pickAndAcquireWithSlotWait(ctx, tried, model, realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
 		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary}, nil)
 		if err != nil {
+			release()
+			release = nil
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
@@ -326,6 +335,8 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 		}
 		obj, aerr := upstream.Aggregate(rc)
 		_ = rc.Close()
+		release()
+		release = nil
 		if aerr != nil {
 			lastErr = aerr
 			continue
@@ -357,14 +368,23 @@ func firstChoiceMessage(obj map[string]any) map[string]any {
 // searchText 执行一次检索，返回注入用的文本与结构化结果；失败返回 false（调用方降级）。
 func (h *Handler) searchText(ctx context.Context, realm, model, query string) (string, []upstream.SearchResult, bool) {
 	tried := map[string]bool{}
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for i := 0; i < webSearchPickTries; i++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
+		a, rel := h.pickAndAcquireWithSlotWait(ctx, tried, model, realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		raw, err := h.cfg.Upstream.Search(ctx, a, query, upstream.WebSearchDefaultMaxResults)
+		release()
+		release = nil
 		if err != nil {
 			var ue *upstream.Error
 			if errors.As(err, &ue) {

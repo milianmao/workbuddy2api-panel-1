@@ -133,14 +133,23 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request) {
 // 请求级错误），调用方应立即返回；否则 lastErr 供调用方决定是否跨域重试。
 func (h *Handler) fetchInRealm(w http.ResponseWriter, r *http.Request, target, realm string, tried map[string]bool) (error, bool) {
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < searchAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, "", realm)
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, "", realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		data, ferr := h.cfg.Upstream.WebFetch(r.Context(), a, target)
+		release()
+		release = nil
 		if ferr == nil {
 			out, perr := normalizeFetchResponse(data, target)
 			if perr != nil {

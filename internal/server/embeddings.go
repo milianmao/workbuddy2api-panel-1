@@ -177,14 +177,23 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < embeddingsAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, "", realm)
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, "", realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		data, err := h.cfg.Upstream.Embeddings(r.Context(), a, bare, inputs)
+		release()
+		release = nil
 		if err == nil {
 			out, nerr := normalizeEmbeddingsResponse(data, len(inputs))
 			if nerr != nil {

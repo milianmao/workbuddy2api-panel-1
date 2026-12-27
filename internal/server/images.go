@@ -137,11 +137,18 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	}
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < imageAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, imageCostEstimate)
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, bare, realm, imageCostEstimate)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		st.uid, st.nick = a.UID, a.Nickname
@@ -153,6 +160,8 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		} else {
 			data, err = h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
 		}
+		release()
+		release = nil
 		if err != nil {
 			lastErr = err
 			var ue *upstream.Error
@@ -281,19 +290,28 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 	}
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < imageAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			lastErr = err
 			break
 		}
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, imageCostEstimate)
+		a, rel := h.pickAndAcquireWithSlotWait(ctx, tried, bare, realm, imageCostEstimate)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
 		data, ierr := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+		release()
+		release = nil
 		if ierr != nil {
 			lastErr = ierr
 			if proxypool.IsError(ierr) {

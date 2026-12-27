@@ -56,15 +56,58 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	return p.pickCost(tried, reqModel, realm, 0)
 }
 
+// PickAndAcquireForRealm 原子选号并占用一个在途名额（不改动传入 tried）。
+func (p *Pool) PickAndAcquireForRealm(tried map[string]bool, reqModel, realm string) *auth.Auth {
+	return p.PickAndAcquireForRealmCost(tried, reqModel, realm, 0)
+}
+
+// PickAndAcquireForRealmCost 同 PickExcludingForRealmCost，但在同一写锁内完成选号与占槽，
+// 避免并发选号与 Acquire 之间出现两号同时被拉起的竞态（single_active_account 关键不变式）。
+func (p *Pool) PickAndAcquireForRealmCost(tried map[string]bool, reqModel, realm string, cost float64) *auth.Auth {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	skip := tried
+	copied := false
+	for {
+		e := p.pickCostLocked(skip, reqModel, realm, cost)
+		if e == nil {
+			return nil
+		}
+		if p.acquireEntryLocked(e) {
+			return e.a
+		}
+		if !copied {
+			next := make(map[string]bool, len(skip)+1)
+			for k, v := range skip {
+				next[k] = v
+			}
+			skip = next
+			copied = true
+		}
+		skip[e.a.UID] = true
+	}
+}
+
 // pickCost 是 pick 的实现；cost > 0 时叠加「扣完本次预估不跌破保留线」的候选过滤。
 func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost float64) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if e := p.pickCostLocked(tried, reqModel, realm, cost); e != nil {
+		return e.a
+	}
+	return nil
+}
+
+// pickCostLocked 在持写锁前提下完成选号（不含 Acquire）。
+func (p *Pool) pickCostLocked(tried map[string]bool, reqModel, realm string, cost float64) *entry {
 	now := time.Now()
+	activeSnap := p.activeByRealmLocked()
+	hasSingleActiveBlocked := false
+	singleActiveHeldNonExclusive := false
 	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
 	// 不健康 / 在途占满 / 保留积分停牌：都不接单（判据统一在 Pool.selectable；
-	// reqModel 非空时用 healthyForModel 口径）。
-	selectableOf := func(e *entry) bool { return realmOK(e) && p.selectable(e, now, reqModel, false) }
+	// reqModel 非空时用 healthyForModel 口径；同域单账号活跃已在下方快照预过滤）。
+	selectableOf := func(e *entry) bool { return realmOK(e) && p.selectableWithoutSingleActive(e, now, reqModel, false) }
 	// floorBlocked 积分保底拦截判定（实现在 floorBlockedForRealmModel，与粘性路径共用）：
 	// 触底 + 收费（本地实测台账 或 上游目录倍率）即拦；免费/未知倍率不受限。
 	floorBlocked := func(e *entry) bool { return p.floorBlockedForRealmModel(e, reqModel, realm, now) }
@@ -88,10 +131,34 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 		// status 只读遍历天然跳过过期项，但内存条目必须在此真正删除）。
 		e.pruneExpiredModelCooldowns(now)
 		e.pruneExpiredModelCosts(now)
+		if blockedByActiveSnapshot(activeSnap, e.a.Realm(), uid) {
+			if realmOK(e) {
+				excl := p.exclusiveBlockedForRealmModel(e, reqModel, realm)
+				expEligible := false
+				if expiringDays > 0 && e.exactCredits() > 0 {
+					if _, ok := expiringDeadlineWithin(e, now, expiringDays); ok &&
+						p.selectableIgnoringBalanceWithoutSingleActive(e, now, reqModel) {
+						expEligible = true
+					}
+				}
+				regEligible := p.selectableWithoutSingleActive(e, now, reqModel, false) &&
+					!floorBlocked(e) && !p.mediaReserveBlocked(e, reqModel, cost)
+				if expEligible && !excl {
+					hasSingleActiveBlocked = true
+					singleActiveHeldNonExclusive = true
+				} else if regEligible {
+					hasSingleActiveBlocked = true
+					if !excl {
+						singleActiveHeldNonExclusive = true
+					}
+				}
+			}
+			continue
+		}
 		// 到期积分硬路由候选：与常规候选并行收集（常规候选仍用于无窗口目标时的回退）。
 		if expiringDays > 0 && realmOK(e) && e.exactCredits() > 0 {
 			if _, ok := expiringDeadlineWithin(e, now, expiringDays); ok &&
-				p.selectableIgnoringBalance(e, now, reqModel) &&
+				p.selectableIgnoringBalanceWithoutSingleActive(e, now, reqModel) &&
 				!p.exclusiveBlockedForRealmModel(e, reqModel, realm) {
 				expiringCands = append(expiringCands, e)
 			}
@@ -119,18 +186,22 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 			selected.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
 			p.pickSeq++
 			selected.usedSeq = p.pickSeq
-			return selected.a
+			return selected
 		}
 	}
 	// 池里只剩「已知免费」的号：放行。宁可撞一次 11158（随后进模型级负缓存），
-	// 也好过把「有号但都没订阅」变成「无号可用」。
-	if len(cands) == 0 && len(exclusiveHeld) > 0 {
+	// 也好过把「有号但都没订阅」变成「无号可用」。若已有付费健康号仅被单账号互斥挡住，
+	// 不放行免费的活跃号去撞 11158，交给调用方等待释放。
+	if len(cands) == 0 && len(exclusiveHeld) > 0 && !singleActiveHeldNonExclusive {
 		cands = exclusiveHeld
 	}
 	if len(cands) == 0 {
+		if hasSingleActiveBlocked {
+			return nil
+		}
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel, cost)
+		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel, cost, activeSnap)
 	}
 	// 账号优先级（issue #62）：配了优先级的号构成「先烧层」，层内有号可用时其余号一律
 	// 不接单——「优先消耗某个账号的余额」是一条硬语义，加权排序做不到（排序只改抽签
@@ -326,7 +397,7 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
 	p.pickSeq++
 	e.usedSeq = p.pickSeq // 单调序号：保证 usedSeq 严格全序（防惊群/LRU 的权威依据）
-	return e.a
+	return e
 }
 
 // floorBlockedForModel 积分保底拦截判定（pick 普通轮换与 PickByUIDForModel 粘性
@@ -416,7 +487,7 @@ func (p *Pool) exclusiveBlockedForRealmModel(e *entry, model, realm string) bool
 // 这里，若兜底不看保底，触底号会被「捞回来」继续接收费模型——表现为同一条
 // floor WARN 反复刷同一个号（实测：credits=1 < floor=150 仍持续中选）。
 // 兜底是**最后一道**选号路径，保底在它之前挡不住就等于没挡。
-func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string, cost float64) *auth.Auth {
+func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string, cost float64, activeSnap map[string]realmActiveState) *entry {
 	var best *entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
@@ -424,6 +495,9 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		}
 		if realm != "" && e.a.Realm() != realm {
 			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
+		}
+		if blockedByActiveSnapshot(activeSnap, e.a.Realm(), uid) {
+			continue // 同域已有活跃账号：兜底也不拉起第二个号
 		}
 		if e.disabled || e.paused {
 			continue // 禁用/暂停选号的账号永不参与兜底
@@ -478,7 +552,7 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 	// 防集中/防惊群失效（entry.usedSeq 契约：每次被选中时取 p.pickSeq 自增值）。
 	p.pickSeq++
 	best.usedSeq = p.pickSeq
-	return best.a
+	return best
 }
 
 // inFlightFull 报告账号是否已占满在途名额（上限按 realm 分档，见 inFlightLimit；
@@ -703,8 +777,12 @@ func (p *Pool) HasExpiringFirstCandidate(reqModel, realm string) bool {
 	}
 	days := clampExpiringFirstDays(p.expiringFirstDays)
 	now := time.Now()
-	for _, e := range p.byUID {
+	activeSnap := p.activeByRealmLocked()
+	for uid, e := range p.byUID {
 		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if blockedByActiveSnapshot(activeSnap, e.a.Realm(), uid) {
 			continue
 		}
 		if e.exactCredits() <= 0 {
@@ -713,7 +791,7 @@ func (p *Pool) HasExpiringFirstCandidate(reqModel, realm string) bool {
 		if _, ok := expiringDeadlineWithin(e, now, days); !ok {
 			continue
 		}
-		if !p.selectableIgnoringBalance(e, now, reqModel) {
+		if !p.selectableIgnoringBalanceWithoutSingleActive(e, now, reqModel) {
 			continue
 		}
 		if p.exclusiveBlockedForRealmModel(e, reqModel, realm) {
@@ -728,6 +806,13 @@ func (p *Pool) HasExpiringFirstCandidate(reqModel, realm string) bool {
 // 含软线）：仅供到期积分硬路由使用——目标是把窗口内要过期的积分烧掉，允许用穿保留线。
 // 禁用/暂停/冷却/熔断/连败降权/模型规则/在途上限/当日积分预算仍然生效。
 func (p *Pool) selectableIgnoringBalance(e *entry, now time.Time, model string) bool {
+	if p.singleActiveBlockedLocked(e) {
+		return false
+	}
+	return p.selectableIgnoringBalanceWithoutSingleActive(e, now, model)
+}
+
+func (p *Pool) selectableIgnoringBalanceWithoutSingleActive(e *entry, now time.Time, model string) bool {
 	if p.inFlightFull(e) || p.dailyCapped(e, now) || p.dailyQuotaBlocked(e, now) {
 		return false
 	}

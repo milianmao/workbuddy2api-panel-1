@@ -628,6 +628,11 @@ type Config struct {
 	Pool struct {
 		MaxInFlight       int `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
 		MaxInFlightGlobal int `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
+		// SingleActiveAccount 同域单账号活跃开关（默认 false，热生效）：开启后 CN 与 Global
+		// 各域同一时刻最多只允许 1 个账号处于在途 API 调用状态，并发请求复用该活跃账号
+		// （受单号 max_in_flight / max_in_flight_global 限制）；满额或不兼容时等待释放，
+		// 不拉起同域其他账号。后台任务（签到/活跃/保活/余额刷新/目录探测）不受限制。
+		SingleActiveAccount bool `json:"single_active_account"`
 		// MinDispatchInterval 同一账号两次出站的最小间隔（Go 时长，如 "300ms"）；
 		// 空 / "0" = 关闭（默认）。只约束出站起点，不约束流式响应时长。
 		MinDispatchInterval string `json:"min_dispatch_interval"`
@@ -1578,6 +1583,11 @@ func applyEnv(c *Config) {
 			c.Pool.ExpiringFirstDays = n
 		}
 	}
+	if v := os.Getenv("WB2A_SINGLE_ACTIVE_ACCOUNT"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Pool.SingleActiveAccount = b
+		}
+	}
 }
 
 // EnvironmentManagedFields 列出被启动环境变量覆盖的配置字段路径（**值不回传**——
@@ -1608,6 +1618,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_EXPIRING_SOON", "pool.expiring_soon", ""}, {"WB2A_PREFER_EXPIRING", "pool.prefer_expiring", "bool"},
 		{"WB2A_EXPIRING_TODAY_FIRST", "pool.expiring_today_first", "bool"},
 		{"WB2A_EXPIRING_FIRST_DAYS", "pool.expiring_first_days", "int"},
+		{"WB2A_SINGLE_ACTIVE_ACCOUNT", "pool.single_active_account", "bool"},
 		{"WB2A_SCHEDULE_JITTER_MINUTES", "schedule.jitter_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MINUTES", "schedule.account_spread_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MIN_GAP_SECONDS", "schedule.account_spread_min_gap_seconds", "int"},

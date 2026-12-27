@@ -278,15 +278,24 @@ func (h *Handler) threeDGenerations(w http.ResponseWriter, r *http.Request) {
 	wait, timeout := threeDWait(req)
 	var lastErr error
 	tried := map[string]bool{}
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < threeDAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, "hy-3d", "cn")
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, "hy-3d", "cn", 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
 		data, err := h.cfg.Upstream.ThreeDGenerations(r.Context(), a, body)
+		release()
+		release = nil
 		if err != nil {
 			// 没有临时凭证是网关侧缺配置，换号也没用：如实回 503，不罚号、不重试。
 			if errors.Is(err, upstream.ErrThreeDNoCredential) {

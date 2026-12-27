@@ -2560,6 +2560,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">连续失败熔断阈值</span>
                 <input name="breaker_threshold" type="number" min="1" placeholder="3"></label>
             </div>
+            <div class="switch"><span class="lb">同域仅允许单账号活跃调用</span>
+              <input type="checkbox" name="single_active_account"></div>
+            <div class="hint" style="margin-top:-2px;margin-bottom:8px">开启后国内（CN）与国际（Global）各域同一时刻最多只允许 1 个账号处于对外 API 在途调用中；并发请求仅复用当前活跃账号（受上方「单账号最大在途」/「国际版在途上限」限制），满额或不兼容时等待当前账号释放，不会拉起同域其他账号。后台任务（签到/活跃/保活/余额刷新/目录探测）不受影响；保存即热生效。</div>
             <div class="grid3">
               <label class="fld"><span class="lb">账号出站最小间隔</span>
                 <input name="min_dispatch_interval" placeholder="0">

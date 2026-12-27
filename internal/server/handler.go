@@ -1930,7 +1930,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
 	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
 	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" &&
+		h.cfg.Pool.ActiveUIDForRealm(realm) == "" &&
+		!h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
@@ -1959,7 +1961,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyUID = ""
 		// 降级换模型后按新模型判断硬路由候选：新模型上有窗口内到期候选时仍走硬路由，
 		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
-		if h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+		if h.cfg.Pool.ActiveUIDForRealm(realm) != "" || h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
 			return
 		}
 		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
@@ -2245,6 +2247,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
+		releaseHeld()
 		// 6004 处理顺序锚在原请求模型，不跟着降级后的 curModel 变：链上的目标模型
 		// 通常没有自己的顺序配置，跟着 curModel 查会退回默认 account_first，把已经
 		// 进入“先换模型”的请求半路改成“先换号”。整轮只认原模型 M 的策略。
@@ -2268,14 +2271,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// acct==nil 的 fallback/429 出口。这保证「最后一个号 6004」也能进入备用模型，
 		// 不会因为 for i < MaxRotate 的条件先退出循环。
 		var acct *auth.Auth
+		pickSkip := triedFor(curModel)
 		if paramInvalidRetryUID != "" {
 			// 11133 偶发重试：钉死同号（不走 sticky / tried 路径）。该号若已不可用
-			// （冷却 / 在途占满 / 模型限额）→ PickByUIDForModel 返回 nil，下面照常回落常规选号。
-			acct = h.cfg.Pool.PickByUIDForModel(paramInvalidRetryUID, curModel)
+			// （冷却 / 在途占满 / 模型限额 / 域不符）→ 返回 nil，下面照常回落常规选号。
+			acct = h.cfg.Pool.PickAndAcquireByUIDForModelRealm(paramInvalidRetryUID, curModel, realm)
 			paramInvalidRetryUID = ""
-			if acct != nil && realm != "" && acct.Realm() != realm {
-				acct = nil
-			}
 		} else if !accountBudgetSpent && stickyUID != "" {
 			// 本地配额是选号前判据：粘性号到线也必须让路，不能因为「粘性」绕过。
 			// ★这里用 Unbind 而不是 Demote：配额是按天（到 reset 才恢复）的结构性不可用，
@@ -2285,22 +2286,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if quotaExcluded[stickyUID] {
 				unbindSticky()
 			} else {
-				acct = h.cfg.Pool.PickByUIDForModel(stickyUID, curModel)
+				acct = h.cfg.Pool.PickAndAcquireByUIDForModelRealm(stickyUID, curModel, realm)
 			}
-			if !accountBudgetSpent && (acct == nil || (realm != "" && acct.Realm() != realm)) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
-				// 本次回落普通轮换。
-				demoteSticky()
-				acct = nil
+			if !accountBudgetSpent && acct == nil {
+				// 若只是同域单账号互斥导致无法使用原粘性号，本轮清空 stickyUID 复用当前
+				// 活跃号，不降级会话历史里的暖号；其余原因仍按原语义 Demote。
+				if active := h.cfg.Pool.ActiveUIDForRealm(realm); active != "" && active != stickyUID {
+					stickyUID = ""
+				} else {
+					demoteSticky()
+				}
 			}
 		}
 		if acct == nil && !accountBudgetSpent {
-			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
+			// 模型感知 + realm 感知原子选号占槽：模型非空时启用 6004 模型级冷却豁免
 			// （healthyForModel），realm 谓词过滤跨域账号。
 			//
 			// 本地配额到线的账号在**选号前**排除：不先选中再 429，因此不消耗
-			// MaxRotate/换号预算；全满时 pick 返回 nil，走 fallback/429。
-			pickSkip := triedFor(curModel)
+			// MaxRotate/换号预算；全满时 pick 返回 nil，走 slot-wait/fallback/429。
 			if len(quotaExcluded) > 0 {
 				pickSkip = make(map[string]bool, len(pickSkip)+len(quotaExcluded))
 				for uid := range triedFor(curModel) {
@@ -2310,14 +2313,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					pickSkip[uid] = true
 				}
 			}
-			acct = h.cfg.Pool.PickExcludingForRealm(pickSkip, curModel, realm)
+			acct = h.cfg.Pool.PickAndAcquireForRealm(pickSkip, curModel, realm)
 		}
 		if acct != nil {
+			heldUID = acct.UID
 			// 去重表跟着当前账号走：A 试过的降级目标不能挡住 B；同一账号内
 			// A→B→A 仍会被这张表拦住。
 			activeFallbackTried = fallbackTriedFor(acct.UID)
 		}
 		if acct == nil {
+			// issue #117 / single_active_account：本域没拿到号只是因为在途占满或被
+			// 同域活跃账号挡住（且本地配额未满）时，先在降级换模型之前等一个名额，
+			// 避免并发尖峰或单号互斥把请求白白推到备用模型或 429/503。
+			if !accountBudgetSpent && !slotWaited && busyWaitCap > 0 &&
+				(h.cfg.ModelLimits == nil || !h.cfg.ModelLimits.LocalQuotaExhausted(realm, curModel)) &&
+				h.cfg.Pool.SlotWaitForRealmExcluding(pickSkip, curModel, realm) {
+				slotWaited = true
+				log.Printf("slot-wait: model=%s realm=%q all healthy accounts at in-flight cap, waiting up to %s then retry once (issue #117)",
+					bareModel, realm, busyWaitCap)
+				if !waitForSlotExcluding(r.Context(), h.cfg.Pool, pickSkip, curModel, realm) {
+					break // 客户端已断连：不必再等
+				}
+				i-- // 等待不算一次换号：槽位留给真正的尝试
+				continue
+			}
 			// ⭐ 模型降级兜底（20261021 补的真实缺口）：全池该模型都处于 6004 冷却时，
 			// PickExcludingForRealm 直接返回 nil —— 若只在上游返回 6004 后降级，这里会
 			// **先报 503、根本走不到降级**，恰好在最需要降级的场景（全池被限流）失效。
@@ -2419,22 +2438,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			// issue #117：全池该模型没号，但原因不是冷却而是**在途占满**时，等一个
-			// 名额再试一次。此前直接 503「all accounts are temporarily unavailable」，
-			// 而真实情况是并发把剩下的号打满了 max_in_flight：两号池里一号撞 6004 锁
-			// 模型后只剩 3 个名额，第 4 个并发请求必然 503，其实几十毫秒后就有名额。
-			// 只等一次、不占在途名额；上限 busyWaitCap（与 14003 同一预算）。
-			// 放在 14003 busy-wait 之后：那是有解封时刻的确定性等待，优先级更高。
-			if !slotWaited && h.cfg.Pool.SlotWaitForRealm(curModel, realm) {
-				slotWaited = true
-				log.Printf("slot-wait: model=%s realm=%q all healthy accounts at in-flight cap, waiting up to %s then retry once (issue #117)",
-					bareModel, realm, busyWaitCap)
-				if !waitForSlot(r.Context(), h.cfg.Pool, curModel, realm) {
-					break // 客户端已断连：不必再等
-				}
-				i-- // 等待不算一次换号：槽位留给真正的尝试
-				continue
-			}
 			st.status = http.StatusServiceUnavailable
 			// 记下"是不是模型级阻塞"。选号返回 nil 有两种完全不同的成因：
 			//   (a) 池子真的没有可用号（账号级冷却/在途占满/积分保底）；
@@ -2452,21 +2455,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.nick = acct.Nickname
 		st.realm = acct.Realm()
 		triedFor(curModel)[acct.UID] = true
-
-		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
-		if !h.cfg.Pool.Acquire(acct.UID) {
-			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
-			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
-			if stickyUID != "" && acct.UID == stickyUID {
-				demoteSticky()
-			}
-			if !rotateBackoff(i, r.Context()) {
-				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
-				break
-			}
-			continue // 最后一个名额被并发抢走 → 换号
-		}
-		heldUID = acct.UID
 		h.touchPresence(acct.UID)
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
@@ -3813,7 +3801,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if code == "no_healthy_account" && onlyInFlightFull(noPick) {
 		status, code = http.StatusTooManyRequests, "pool_busy"
 		msg = "all accounts are busy with in-flight requests; retry after a short wait"
-		hint = fmt.Sprintf("pool_busy: %d account(s) at max in-flight (pool.max_in_flight); the accounts themselves are fine", noPick.InFlightFull)
+		if noPick.SingleActive > 0 {
+			hint = fmt.Sprintf("pool_busy: single_active_account active in this realm; %d account(s) at max in-flight (pool.max_in_flight) and %d healthy account(s) waiting (pool.single_active_account)", noPick.InFlightFull, noPick.SingleActive)
+		} else {
+			hint = fmt.Sprintf("pool_busy: %d account(s) at max in-flight (pool.max_in_flight); the accounts themselves are fine", noPick.InFlightFull)
+		}
 		retryAfterSec = poolBusyRetryAfterSec
 		quota, quotaCode = false, 0
 	}
@@ -3871,6 +3863,9 @@ const poolBusyRetryAfterSec = 5
 // onlyInFlightFull 本域账号只是「在途名额占满」，没有任何别的拦路成因。
 // tried 不在判据里：本轮已试过的号同样是「正在忙」，不该把结论拉回 no_healthy_account。
 func onlyInFlightFull(n pool.NoPick) bool {
+	if n.SingleActive > 0 && n.Healthy == 0 {
+		return true
+	}
 	return n.InFlightFull > 0 && n.Healthy == 0 && n.Cooling == 0 && n.Paused == 0 &&
 		n.Disabled == 0 && n.RulesBlocked == 0 && n.Reserve == 0 && n.Floor == 0
 }

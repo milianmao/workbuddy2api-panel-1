@@ -113,6 +113,11 @@ type Pool struct {
 	// maxInFlightGlobal global 域单账号在途上限分档（WAF 403 修复 P1-1：global 域
 	// WAF 风控更紧，压低并发）；0 = 未设置，回落 maxInFlight（不分档，零回归）。
 	maxInFlightGlobal int
+	// singleActiveAccount 同域单账号活跃开关（默认 false，热生效）：开启后 CN 与
+	// Global 各域同一时刻最多只允许 1 个账号处于在途调用状态，并发请求复用该活跃
+	// 账号（受单号 max_in_flight / max_in_flight_global 限制）；满额或不兼容时等待
+	// 释放，不拉起同域其他账号。仅作用于对外 API 选号/Acquire，不影响后台任务。
+	singleActiveAccount bool
 	// dispatch 账号级出站节拍（SetDispatchGate 注入；gap/jitter 均 0 = 关闭）。
 	// 读路径在 DispatchWait 里取 p.mu 读锁拿快照。
 	dispatch dispatchGate
@@ -580,6 +585,131 @@ func (p *Pool) SetMaxInFlightGlobal(n int) {
 	}
 }
 
+// SetSingleActiveAccount 设置同域单账号活跃开关（热生效）。
+func (p *Pool) SetSingleActiveAccount(enabled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.singleActiveAccount = enabled
+}
+
+// SingleActiveAccount 报告同域单账号活跃开关当前状态。
+func (p *Pool) SingleActiveAccount() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.singleActiveAccount
+}
+
+// ActiveUIDForRealm 返回指定域当前正在活跃调用（inFlight > 0）的账号 UID。
+// 未开启 single_active_account 或该域无活跃账号时返回空串；存在多个时取最小 UID（确定性）。
+func (p *Pool) ActiveUIDForRealm(realm string) string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.singleActiveAccount {
+		return ""
+	}
+	best := ""
+	for uid, e := range p.byUID {
+		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if e.inFlight.Load() <= 0 {
+			continue
+		}
+		if best == "" || uid < best {
+			best = uid
+		}
+	}
+	return best
+}
+
+// realmActiveState 某域当前的在途活跃快照（仅在开启 single_active_account 时构建）。
+type realmActiveState struct {
+	uid   string
+	count int
+}
+
+// activeByRealmLocked 单次扫描收集各域的活跃账号数与最小 UID。
+// 未开启开关或全池空闲时返回 nil（零分配）；调用方需已持有 p.mu（读锁或写锁）。
+func (p *Pool) activeByRealmLocked() map[string]realmActiveState {
+	if !p.singleActiveAccount {
+		return nil
+	}
+	var active map[string]realmActiveState
+	for uid, e := range p.byUID {
+		if e.inFlight.Load() <= 0 {
+			continue
+		}
+		if active == nil {
+			active = make(map[string]realmActiveState, 2)
+		}
+		r := e.a.Realm()
+		cur := active[r]
+		cur.count++
+		if cur.uid == "" || uid < cur.uid {
+			cur.uid = uid
+		}
+		active[r] = cur
+	}
+	return active
+}
+
+// blockedByActiveSnapshot 判断 (realm, uid) 是否被同域单账号活跃限制挡住。
+// 若热开启瞬间该域已有 >1 个号在途，则一律阻塞新请求直到回落到 <=1。
+func blockedByActiveSnapshot(snap map[string]realmActiveState, realm, uid string) bool {
+	if len(snap) == 0 {
+		return false
+	}
+	cur, ok := snap[realm]
+	if !ok || cur.count == 0 {
+		return false
+	}
+	if cur.count > 1 {
+		return true
+	}
+	return cur.uid != uid
+}
+
+// otherActiveInRealmLocked 返回同域中除 uid 外的任一活跃账号；调用方需已持有 p.mu。
+func (p *Pool) otherActiveInRealmLocked(realm, uid string) *entry {
+	for otherUID, other := range p.byUID {
+		if otherUID == uid || other.a.Realm() != realm {
+			continue
+		}
+		if other.inFlight.Load() > 0 {
+			return other
+		}
+	}
+	return nil
+}
+
+// singleActiveBlockedLocked 判断账号是否因同域已有其他活跃账号而被阻塞。
+// 调用方需已持有 p.mu。
+func (p *Pool) singleActiveBlockedLocked(e *entry) bool {
+	return p.singleActiveAccount && p.otherActiveInRealmLocked(e.a.Realm(), e.a.UID) != nil
+}
+
+// acquireEntryLocked 在持锁前提下通过 CAS 占用一个在途名额（Release 在 RLock 下 CAS 递减）。
+func (p *Pool) acquireEntryLocked(e *entry) bool {
+	return acquireWithLimit(e, p.inFlightLimit(e))
+}
+
+func acquireWithLimit(e *entry, limit int) bool {
+	if limit <= 0 {
+		// 不限：计数仍累加（供状态观测），但永不拒绝。
+		e.inFlight.Add(1)
+		return true
+	}
+	for {
+		cur := e.inFlight.Load()
+		if cur >= int64(limit) {
+			return false
+		}
+		if e.inFlight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
 // inFlightLimit 报告账号的生效在途上限（global 分档优先，回落 maxInFlight）；
 // 0 = 不限。调用方需已持 p.mu（或快照过 limit，见 Acquire）。
 func (p *Pool) inFlightLimit(e *entry) int {
@@ -695,6 +825,10 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
 func (p *Pool) Acquire(uid string) bool {
 	p.mu.RLock()
+	if p.singleActiveAccount {
+		p.mu.RUnlock()
+		return p.acquireSingleActive(uid)
+	}
 	e, ok := p.byUID[uid]
 	if !ok {
 		p.mu.RUnlock()
@@ -706,20 +840,25 @@ func (p *Pool) Acquire(uid string) bool {
 	}
 	limit := p.inFlightLimit(e)
 	p.mu.RUnlock()
-	if limit <= 0 {
-		// 不限：计数仍累加（供状态观测），但永不拒绝。
-		e.inFlight.Add(1)
-		return true
+	return acquireWithLimit(e, limit)
+}
+
+// acquireSingleActive 在写锁下串行校验同域单账号活跃限制并原子占槽，
+// 保证同域绝不会有两个账号同时从 0 变为 inFlight > 0。
+func (p *Pool) acquireSingleActive(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
 	}
-	for {
-		cur := e.inFlight.Load()
-		if cur >= int64(limit) {
-			return false
-		}
-		if e.inFlight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
+	if p.dailyQuotaBlocked(e, time.Now()) {
+		return false
 	}
+	if p.singleActiveAccount && p.otherActiveInRealmLocked(e.a.Realm(), uid) != nil {
+		return false
+	}
+	return p.acquireEntryLocked(e)
 }
 
 // Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。

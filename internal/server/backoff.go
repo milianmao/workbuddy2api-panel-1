@@ -7,8 +7,10 @@ import (
 	"context"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
@@ -134,16 +136,49 @@ func isModelBusyReason(reason string) bool {
 // （与 14003 那个 busy-wait 共用同一预算，不引入新开关）。返回 false = 客户端断连。
 // 等到名额、或池况变成别的原因（冷却/停牌）都提前收手——由调用方重选一次定论。
 func waitForSlot(ctx context.Context, p *pool.Pool, model, realm string) bool {
+	return waitForSlotExcluding(ctx, p, nil, model, realm)
+}
+
+// waitForSlotExcluding 同 waitForSlot，但跳过 skip 中已尝试/已排除的账号。
+func waitForSlotExcluding(ctx context.Context, p *pool.Pool, skip map[string]bool, model, realm string) bool {
 	deadline := time.Now().Add(busyWaitCap)
 	for time.Now().Before(deadline) {
 		if !sleepCtx(ctx, slotPoll) {
 			return false
 		}
-		if !p.SlotWaitForRealm(model, realm) {
+		if !p.SlotWaitForRealmExcluding(skip, model, realm) {
 			return true
 		}
 	}
 	return true
+}
+
+// pickAndAcquireWithSlotWait 为非 chat 对外 API 原子选号并占槽；若全池暂时满额或被
+// single_active_account 挡住，最多等待 busyWaitCap 后再试一次。返回的 release 幂等。
+func (h *Handler) pickAndAcquireWithSlotWait(ctx context.Context, tried map[string]bool, model, realm string, cost float64) (*auth.Auth, func()) {
+	pick := func() *auth.Auth {
+		if cost > 0 {
+			return h.cfg.Pool.PickAndAcquireForRealmCost(tried, model, realm, cost)
+		}
+		return h.cfg.Pool.PickAndAcquireForRealm(tried, model, realm)
+	}
+	a := pick()
+	if a == nil && busyWaitCap > 0 && h.cfg.Pool.SlotWaitForRealmExcluding(tried, model, realm) {
+		if waitForSlotExcluding(ctx, h.cfg.Pool, tried, model, realm) {
+			a = pick()
+		}
+	}
+	if a == nil {
+		return nil, nil
+	}
+	uid := a.UID
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			h.cfg.Pool.Release(uid)
+		})
+	}
+	return a, release
 }
 
 // slotPoll 等在途名额的轮询间隔：名额是按请求收尾释放的，几十毫秒内必有一次，不必更密。

@@ -179,6 +179,7 @@
     "account_daily_credit_limits": {},
     "max_in_flight": 3,
     "max_in_flight_global": 2,
+    "single_active_account": false,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",
     "breaker_cooldown_max": "6h",

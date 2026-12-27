@@ -144,15 +144,24 @@ func (h *Handler) speech(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < audioAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, "", realm)
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, "", realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		st.uid, st.nick, st.realm, st.attempts = a.UID, a.Nickname, realm, attempt+1
 		pcm, err := h.cfg.Upstream.Speech(r.Context(), a, text, req.Voice)
+		release()
+		release = nil
 		if err == nil {
 			if len(pcm) == 0 {
 				st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeHTTPError
@@ -264,15 +273,24 @@ func (h *Handler) transcriptions(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < audioAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, "", realm)
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, "", realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		st.uid, st.nick, st.realm, st.attempts = a.UID, a.Nickname, realm, attempt+1
 		text, err := h.cfg.Upstream.Transcribe(r.Context(), a, fh.Filename, fh.Header.Get("Content-Type"), audio)
+		release()
+		release = nil
 		if err == nil {
 			st.status, st.outcome = http.StatusOK, reqlog.OutcomeSuccess
 			if format == "text" {

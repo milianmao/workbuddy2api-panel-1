@@ -264,11 +264,18 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		maxResults = req.Count
 	}
 	var lastErr error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for attempt := 0; attempt < searchAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, "", realm)
+		a, rel := h.pickAndAcquireWithSlotWait(r.Context(), tried, "", realm, 0)
 		if a == nil {
 			break
 		}
+		release = rel
 		tried[a.UID] = true
 		h.touchPresence(a.UID)
 		var data json.RawMessage
@@ -278,6 +285,8 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		} else {
 			data, err = h.cfg.Upstream.Search(r.Context(), a, query, maxResults)
 		}
+		release()
+		release = nil
 		if err == nil {
 			w.Header().Set("Content-Type", "application/json")
 			if dshClient {
