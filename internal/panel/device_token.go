@@ -1,13 +1,22 @@
-// device_token.go 设备风控令牌（X-Device-Token）管理接口。
+// device_token.go 外部设备令牌（X-Device-Token）面板 API：内存推送 / 状态 / 清除 / 刷新。
 //
-// 用于远程 Docker 部署形态：宿主机（Windows / macOS 桌面端侧）通过 Turing SDK
-// 定时签发 v3 令牌后，携带网关 Bearer api_key 推送至 POST /panel/api/device_token，
-// 原子写入 upstream.device_token_file，触发 upstream 侧按 mtime 即时热读。
-// GET 仅返回元数据与短前缀，绝不回显完整令牌。
+// 路由（均受面板 Bearer api_key 与跨站写闸保护，语义见 internal/upstream/device_token.go）：
+//
+//	PUT    /panel/api/device_token                    全局推送 {"token","ttl_seconds"}（兼容 "device_token"）
+//	POST   /panel/api/device_token                    旧版兼容：写入全局内存推送槽；配置了单文件时同步原子落盘
+//	DELETE /panel/api/device_token[?all=1]            清全局；all=1 清全局 + 全部按号
+//	GET    /panel/api/device_token                    脱敏状态（不含完整令牌）
+//	POST   /panel/api/device_token/refresh            立即清文件缓存并淘汰过期推送
+//	PUT    /panel/api/accounts/{uid}/device_token     按号推送 {"token","ttl_seconds"}（兼容 "device_token"）
+//	DELETE /panel/api/accounts/{uid}/device_token     清按号推送
+//
+// 推送的令牌只驻留进程内存、不落盘（旧版 POST 在配置了单文件时除外）；turing-sdk / Node / Wine
+// 由外部供给器运行，本仓不内置也不伪造令牌。
 package panel
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -19,13 +28,27 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
-const deviceTokenBodyLimit = 16 << 10
+// deviceTokenBodySlack 推送 JSON 信封余量（字段名、ttl_seconds、转义冗余）。
+const deviceTokenBodySlack = 8 << 10
 
-func (p *Panel) deviceTokenFilePath() string {
-	if p.cfg.Upstream == nil {
-		return ""
+// deviceTokenBodyLimit 推送请求体上限：跟随 upstream.GetDeviceTokenMaxLen() 动态取值
+// （令牌上限 + 信封余量），随 device_token_max_len 配置热生效，全局/按号/旧版 POST 同一路径。
+func deviceTokenBodyLimit() int64 {
+	return int64(upstream.GetDeviceTokenMaxLen()) + deviceTokenBodySlack
+}
+
+// deviceTokenPutBody 推送请求体（ttl_seconds 省略/0 = 不设硬过期，上限 86400）。
+type deviceTokenPutBody struct {
+	Token       string `json:"token"`
+	DeviceToken string `json:"device_token"`
+	TTLSeconds  *int64 `json:"ttl_seconds"`
+}
+
+func (b deviceTokenPutBody) value() string {
+	if b.Token != "" {
+		return b.Token
 	}
-	return strings.TrimSpace(p.cfg.Upstream.DeviceTokenFile)
+	return b.DeviceToken
 }
 
 func tokenPrefix(tok string) string {
@@ -35,115 +58,158 @@ func tokenPrefix(tok string) string {
 	return tok[:8]
 }
 
-func hasControlByte(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return true
-		}
+// upstreamForDeviceToken 取共享上游 client（nil 时回 501 并返回 nil）。
+func (p *Panel) upstreamForDeviceToken(w http.ResponseWriter) *upstream.Client {
+	if p.cfg.Upstream == nil {
+		writeErr(w, http.StatusNotImplemented, "upstream client unavailable")
+		return nil
 	}
-	return false
+	return p.cfg.Upstream
 }
 
-// deviceTokenStatus GET /panel/api/device_token：查询当前 device_token_file 状态。
-func (p *Panel) deviceTokenStatus(w http.ResponseWriter, r *http.Request) {
-	path := p.deviceTokenFilePath()
-	resp := map[string]any{
-		"configured": path != "",
-		"path":       path,
-		"present":    false,
-		"length":     0,
-		"prefix":     "",
-		"updated_at": "",
-		"error":      "",
+// decodeDeviceTokenPut 解析并校验推送请求体（上限 = 令牌上限 + 信封余量；业务校验由 upstream 层做）。
+func decodeDeviceTokenPut(w http.ResponseWriter, r *http.Request) (token string, ttl time.Duration, ok bool) {
+	lim := deviceTokenBodyLimit()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, lim+1))
+	if err != nil || len(raw) > int(lim) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid body (max %d KiB)", lim>>10))
+		return "", 0, false
 	}
-	if path == "" {
-		writeJSON(w, http.StatusOK, resp)
-		return
+	var req deviceTokenPutBody
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return "", 0, false
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			resp["error"] = err.Error()
+	if req.TTLSeconds != nil {
+		if *req.TTLSeconds < 0 || *req.TTLSeconds > 86400 {
+			writeErr(w, http.StatusBadRequest, "ttl_seconds out of range (0..86400)")
+			return "", 0, false
 		}
-		writeJSON(w, http.StatusOK, resp)
-		return
+		ttl = time.Duration(*req.TTLSeconds) * time.Second
 	}
-	resp["updated_at"] = info.ModTime().UTC().Format(time.RFC3339)
-	if info.Size() > int64(upstream.DeviceTokenFileMaxLen) {
-		resp["error"] = "device token file too large"
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		resp["error"] = err.Error()
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-	tok := strings.TrimSpace(string(raw))
-	if tok == "" {
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-	resp["present"] = true
-	resp["length"] = len(tok)
-	resp["prefix"] = tokenPrefix(tok)
-	writeJSON(w, http.StatusOK, resp)
+	return req.value(), ttl, true
 }
 
-// deviceTokenUpdate POST /panel/api/device_token：校验并原子写入 device_token_file。
-func (p *Panel) deviceTokenUpdate(w http.ResponseWriter, r *http.Request) {
-	path := p.deviceTokenFilePath()
-	if path == "" {
-		writeErr(w, http.StatusBadRequest, "upstream.device_token_file is not configured")
+// deviceTokenGet GET /panel/api/device_token —— 脱敏状态。
+func (p *Panel) deviceTokenGet(w http.ResponseWriter, r *http.Request) {
+	c := p.upstreamForDeviceToken(w)
+	if c == nil {
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, deviceTokenBodyLimit+1))
+	writeJSON(w, http.StatusOK, c.DeviceTokenStatus())
+}
+
+// deviceTokenPut PUT /panel/api/device_token —— 推送全局令牌。
+func (p *Panel) deviceTokenPut(w http.ResponseWriter, r *http.Request) {
+	p.deviceTokenPutForUID(w, r, "")
+}
+
+// deviceTokenPostLegacy POST /panel/api/device_token —— 旧版兼容入口：
+// 同时接受 {"token":"..."} 与 {"device_token":"..."}，写入全局内存推送槽；
+// 若配置了单文件 upstream.device_token_file（非目录）则同步原子落盘并失效文件缓存。
+func (p *Panel) deviceTokenPostLegacy(w http.ResponseWriter, r *http.Request) {
+	c := p.upstreamForDeviceToken(w)
+	if c == nil {
+		return
+	}
+	tok, ttl, ok := decodeDeviceTokenPut(w, r)
+	if !ok {
+		return
+	}
+	st, err := c.SetPushedDeviceToken("", tok, ttl)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "failed to read request body")
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(raw) > deviceTokenBodyLimit {
-		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		return
-	}
-	var body struct {
-		DeviceToken string `json:"device_token"`
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json body")
-		return
-	}
-	tok := strings.TrimSpace(body.DeviceToken)
-	if tok == "" {
-		writeErr(w, http.StatusBadRequest, "device_token is empty")
-		return
-	}
-	if len(tok) > upstream.DeviceTokenFileMaxLen {
-		writeErr(w, http.StatusBadRequest, "device_token exceeds 4096 bytes")
-		return
-	}
-	if hasControlByte(tok) {
-		writeErr(w, http.StatusBadRequest, "device_token contains control characters")
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to prepare device_token directory: "+err.Error())
-		return
-	}
-	if err := safefile.Write(path, []byte(tok+"\n"), 0o600); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to write device_token file: "+err.Error())
-		return
-	}
-	info, err := os.Stat(path)
-	updatedAt := ""
-	if err == nil {
-		updatedAt = info.ModTime().UTC().Format(time.RFC3339)
+	trimmed := strings.TrimSpace(tok)
+	updatedAt := st.UpdatedAt
+	if path := c.DeviceTokenFilePath(); path != "" {
+		if info, statErr := os.Stat(path); statErr != nil || !info.IsDir() {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				writeErr(w, http.StatusInternalServerError, "failed to prepare device_token directory: "+err.Error())
+				return
+			}
+			if err := safefile.Write(path, []byte(trimmed+"\n"), 0o600); err != nil {
+				writeErr(w, http.StatusInternalServerError, "failed to write device_token file: "+err.Error())
+				return
+			}
+			c.InvalidateDeviceTokenCaches()
+			if fi, fiErr := os.Stat(path); fiErr == nil {
+				updatedAt = fi.ModTime().UTC().Format(time.RFC3339)
+			}
+			st = c.DeviceTokenStatus()
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"length":     len(tok),
-		"prefix":     tokenPrefix(tok),
-		"updated_at": updatedAt,
+		"ok":              true,
+		"length":          len(trimmed),
+		"prefix":          tokenPrefix(trimmed),
+		"updated_at":      updatedAt,
+		"mode":            st.Mode,
+		"source":          st.Source,
+		"ready":           st.Ready,
+		"stale":           st.Stale,
+		"token_prefix":    st.TokenPrefix,
+		"token_len":       st.TokenLen,
+		"max_len":         st.MaxLen,
+		"intl_enabled":    st.IntlEnabled,
+		"expires_at":      st.ExpiresAt,
+		"pushed_accounts": st.PushedAccounts,
 	})
+}
+
+// accountDeviceTokenPut PUT /panel/api/accounts/{uid}/device_token —— 按号推送。
+func (p *Panel) accountDeviceTokenPut(w http.ResponseWriter, r *http.Request) {
+	p.deviceTokenPutForUID(w, r, r.PathValue("uid"))
+}
+
+func (p *Panel) deviceTokenPutForUID(w http.ResponseWriter, r *http.Request, uid string) {
+	c := p.upstreamForDeviceToken(w)
+	if c == nil {
+		return
+	}
+	tok, ttl, ok := decodeDeviceTokenPut(w, r)
+	if !ok {
+		return
+	}
+	st, err := c.SetPushedDeviceToken(uid, tok, ttl)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// deviceTokenDelete DELETE /panel/api/device_token[?all=1]。
+func (p *Panel) deviceTokenDelete(w http.ResponseWriter, r *http.Request) {
+	c := p.upstreamForDeviceToken(w)
+	if c == nil {
+		return
+	}
+	if r.URL.Query().Get("all") == "1" {
+		c.ClearAllPushedDeviceTokens()
+	} else {
+		c.ClearPushedDeviceToken("")
+	}
+	writeJSON(w, http.StatusOK, c.DeviceTokenStatus())
+}
+
+// accountDeviceTokenDelete DELETE /panel/api/accounts/{uid}/device_token。
+func (p *Panel) accountDeviceTokenDelete(w http.ResponseWriter, r *http.Request) {
+	c := p.upstreamForDeviceToken(w)
+	if c == nil {
+		return
+	}
+	c.ClearPushedDeviceToken(r.PathValue("uid"))
+	writeJSON(w, http.StatusOK, c.DeviceTokenStatus())
+}
+
+// deviceTokenRefresh POST /panel/api/device_token/refresh —— 立即重读文件并淘汰过期条目。
+func (p *Panel) deviceTokenRefresh(w http.ResponseWriter, r *http.Request) {
+	c := p.upstreamForDeviceToken(w)
+	if c == nil {
+		return
+	}
+	c.InvalidateDeviceTokenCaches()
+	writeJSON(w, http.StatusOK, c.DeviceTokenStatus())
 }

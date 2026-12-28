@@ -70,12 +70,35 @@ func TestLoginStartReusesUpstreamDeviceTokenFile(t *testing.T) {
 func TestLoginDeviceTokenFileMaxLen(t *testing.T) {
 	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "")
 	over := filepath.Join(t.TempDir(), "device_token_big")
-	if err := os.WriteFile(over, []byte(strings.Repeat("B", upstream.DeviceTokenFileMaxLen+1)), 0o600); err != nil {
+	if err := os.WriteFile(over, []byte(strings.Repeat("B", upstream.GetDeviceTokenMaxLen()+100)), 0o600); err != nil {
 		t.Fatalf("write oversized token file: %v", err)
 	}
 	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", over)
 	if got := loginDeviceToken(); got != "" {
 		t.Fatalf("oversized token file must be rejected, got len=%d", len(got))
+	}
+}
+
+func TestLoginDeviceTokenIntlAndPushReuse(t *testing.T) {
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "")
+	up := &upstream.Client{}
+	if _, err := up.SetPushedDeviceToken("", "v3:global-login-tok", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{Upstream: up})
+	cnSite := loginsite.ForRealm(loginsite.RealmCN)
+	glSite := loginsite.ForRealm(loginsite.RealmGlobal)
+
+	if got := p.deviceTokenFor(cnSite); got != "v3:global-login-tok" {
+		t.Fatalf("CN login should reuse global push, got %q", got)
+	}
+	if got := p.deviceTokenFor(glSite); got != "" {
+		t.Fatalf("Global login with intl=false must be empty, got %q", got)
+	}
+	up.SetDeviceTokenConfig("", "", true)
+	if got := p.deviceTokenFor(glSite); got != "v3:global-login-tok" {
+		t.Fatalf("Global login with intl=true should get global push, got %q", got)
 	}
 }
 

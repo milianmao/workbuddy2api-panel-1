@@ -278,7 +278,7 @@ func validateRealmMatch(stateRealm, cliRealm string) error {
 func runURL(site loginsite.Site, statePath string, client *http.Client, out io.Writer) {
 	stateURL, _, _, _ := site.Endpoints()
 	// auth/state 真机带 x-device-token（取到才发）+ x-custom-channel-id + 五个 x-no-*。
-	headers := withExtra(commonHeaders(site), site.HeadersForState(loginDeviceToken()))
+	headers := withExtra(commonHeaders(site), site.HeadersForState(loginDeviceTokenFor(site)))
 	data, _, err := doJSON(client, http.MethodPost, stateURL, headers, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		fatal("auth state failed: %v", err)
@@ -308,18 +308,19 @@ func loginDeviceNonce() string {
 // 真机为 `v3:<base64…>`，由桌面端 qimei 组件本地生成，无法从 machineId 推导。
 // 取不到就返回空串（调用方据此不发该头）——伪造比缺失更容易被判成非客户端。
 // 来源：CODEBUDDY_LOGIN_DEVICE_TOKEN / CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE，
-// 回退复用 WB2A_DEVICE_TOKEN / WB2A_DEVICE_TOKEN_FILE（文件上限 4KB）。
+// 回退复用 WB2A_DEVICE_TOKEN / WB2A_DEVICE_TOKEN_FILE（受 GetDeviceTokenMaxLen 约束，单行可见 ASCII）。
 func loginDeviceToken() string {
+	maxLen := upstream.GetDeviceTokenMaxLen()
 	for _, env := range []string{"CODEBUDDY_LOGIN_DEVICE_TOKEN", "WB2A_DEVICE_TOKEN"} {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+		if v := strings.TrimSpace(os.Getenv(env)); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
 			return v
 		}
 	}
 	for _, env := range []string{"CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "WB2A_DEVICE_TOKEN_FILE"} {
 		if p := strings.TrimSpace(os.Getenv(env)); p != "" {
-			if info, err := os.Stat(p); err == nil && info.Size() <= int64(upstream.DeviceTokenFileMaxLen) {
-				if b, err := os.ReadFile(p); err == nil && len(b) <= upstream.DeviceTokenFileMaxLen {
-					if tok := strings.TrimSpace(string(b)); tok != "" {
+			if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() <= int64(maxLen)+64 {
+				if b, err := os.ReadFile(p); err == nil {
+					if tok := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(tok) && len(tok) <= maxLen {
 						return tok
 					}
 				}
@@ -327,6 +328,15 @@ func loginDeviceToken() string {
 		}
 	}
 	return ""
+}
+
+// loginDeviceTokenFor 按登录站点决定是否发送 X-Device-Token：CN 站点直接返回；
+// 国际版默认不发（避免多号共用同一设备令牌），仅 WB2A_DEVICE_TOKEN_INTL=true 时发。
+func loginDeviceTokenFor(site loginsite.Site) string {
+	if site.Realm == loginsite.RealmGlobal && !strings.EqualFold(strings.TrimSpace(os.Getenv("WB2A_DEVICE_TOKEN_INTL")), "true") {
+		return ""
+	}
+	return loginDeviceToken()
 }
 
 // runPoll 执行 poll 子命令：读 state 文件（realm/site 校验），向站点 token 端点
@@ -353,7 +363,7 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 	}
 	// auth/token 真机是唯一不带 x-domain 的端点（只有公共头 + 五个 x-no-*）；配置了设备令牌时一并携带。
 	tokenExtra := site.HeadersForToken()
-	if tok := loginDeviceToken(); tok != "" {
+	if tok := loginDeviceTokenFor(site); tok != "" {
 		tokenExtra["X-Device-Token"] = tok
 	}
 	tokenH := withExtra(commonHeaders(site), tokenExtra)

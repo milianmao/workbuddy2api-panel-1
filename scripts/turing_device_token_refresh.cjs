@@ -5,23 +5,29 @@
  * WorkBuddy desktop Turing Shield SDK (turing_sdk.node) device token refresher.
  *
  * Pure Node.js CommonJS script with zero external dependencies (Node 22+ recommended).
- * Supports atomic local file output (--out), authenticated remote Panel hot-push
- * (--push-url + --api-key / WB2A_API_KEY), and optional post-write hook (--post-cmd).
+ * Supports atomic local file output (--out), authenticated remote Panel memory push
+ * (PUT /panel/api/device_token and PUT /panel/api/accounts/{uid}/device_token),
+ * automatic --per-account fan-out across active accounts from /panel/api/overview,
+ * --legacy-post compatibility for older gateways, and optional --post-cmd hook.
  *
- * Default interval: 240s (4 minutes), matching official desktop 5-minute refresh cycle
- * with a safety margin. Never prints full tokens or API keys.
+ * Default interval: 240s (4 minutes), default TTL: 660s (11 minutes),
+ * default max token size: 65536 bytes (64KiB, matching gateway #441 / #449).
+ * Never prints full tokens or API keys.
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execSync } = require('node:child_process');
 
-const MAX_TOKEN_BYTES = 4096;
+const DEFAULT_MAX_TOKEN_BYTES = 65536;
 const DEFAULT_CHANNEL_ID = 109144;
 const DEFAULT_PRODUCT_NAME = 'WorkBuddy';
 const DEFAULT_PRODUCT_VERSION = '5.13.2';
 const DEFAULT_INTERVAL_SEC = 240;
 const MIN_INTERVAL_SEC = 30;
+const DEFAULT_TTL_SEC = 660;
+const MAX_TTL_SEC = 86400;
 const DEFAULT_TIMEOUT_MS = 15000;
 const BACKOFF_STEPS_SEC = [15, 30, 60];
 
@@ -37,6 +43,14 @@ function usage() {
         '  --out <file>            Atomically write token to local file (env: WB2A_DEVICE_TOKEN_OUT)',
         '  --push-url <url>        Panel base URL or /panel/api/device_token (env: WB2A_PUSH_URL)',
         '  --api-key <key>         Panel Bearer API key (env: WB2A_API_KEY)',
+        '  --uid <uid>             Push single account token via PUT /panel/api/accounts/{uid}/device_token (env: WB2A_DEVICE_TOKEN_UID)',
+        '  --per-account           Fetch /panel/api/overview and push a distinct token per eligible account (env: WB2A_PER_ACCOUNT)',
+        '  --realm <cn|global|all> Account realm filter for --per-account (default: cn, env: WB2A_DEVICE_TOKEN_REALM)',
+        '  --include-paused        Include paused accounts in --per-account mode',
+        '  --no-global             In --per-account mode, skip pushing the global token slot',
+        '  --ttl <sec>             Memory push TTL seconds, 0..86400 (default: 660, env: WB2A_DEVICE_TOKEN_TTL)',
+        '  --max-bytes <n>         Max token byte length (default: 65536, env: WB2A_DEVICE_TOKEN_MAX_BYTES)',
+        '  --legacy-post           Use legacy POST /panel/api/device_token with {"device_token": ...}',
         '  --post-cmd <cmd>        Shell command executed after writing --out (env: WB2A_POST_CMD)',
         '  --interval <sec>        Refresh interval in seconds (default: 240, min: 30, env: WB2A_REFRESH_INTERVAL)',
         '  --once                  Run one refresh cycle and exit',
@@ -44,6 +58,10 @@ function usage() {
         '  --no-cache              Set usingCachedMessage=false when fetching token',
         '  --help                  Show this help and exit',
     ].join('\n'));
+}
+
+function parseBoolEnv(v) {
+    return /^(1|true|yes|on)$/i.test(String(v || '').trim());
 }
 
 function parseArgs(argv) {
@@ -55,6 +73,14 @@ function parseArgs(argv) {
         out: process.env.WB2A_DEVICE_TOKEN_OUT || '',
         pushUrl: process.env.WB2A_PUSH_URL || '',
         apiKey: process.env.WB2A_API_KEY || '',
+        uid: process.env.WB2A_DEVICE_TOKEN_UID || '',
+        perAccount: parseBoolEnv(process.env.WB2A_PER_ACCOUNT),
+        realm: (process.env.WB2A_DEVICE_TOKEN_REALM || 'cn').trim().toLowerCase(),
+        includePaused: false,
+        noGlobal: false,
+        ttlSec: process.env.WB2A_DEVICE_TOKEN_TTL || String(DEFAULT_TTL_SEC),
+        maxBytes: process.env.WB2A_DEVICE_TOKEN_MAX_BYTES || String(DEFAULT_MAX_TOKEN_BYTES),
+        legacyPost: false,
         postCmd: process.env.WB2A_POST_CMD || '',
         intervalSec: process.env.WB2A_REFRESH_INTERVAL || String(DEFAULT_INTERVAL_SEC),
         once: false,
@@ -78,6 +104,14 @@ function parseArgs(argv) {
             case '--out': opts.out = needValue(i++, arg); break;
             case '--push-url': opts.pushUrl = needValue(i++, arg); break;
             case '--api-key': opts.apiKey = needValue(i++, arg); break;
+            case '--uid': opts.uid = needValue(i++, arg); break;
+            case '--per-account': opts.perAccount = true; break;
+            case '--realm': opts.realm = needValue(i++, arg).trim().toLowerCase(); break;
+            case '--include-paused': opts.includePaused = true; break;
+            case '--no-global': opts.noGlobal = true; break;
+            case '--ttl': opts.ttlSec = needValue(i++, arg); break;
+            case '--max-bytes': opts.maxBytes = needValue(i++, arg); break;
+            case '--legacy-post': opts.legacyPost = true; break;
             case '--post-cmd': opts.postCmd = needValue(i++, arg); break;
             case '--interval': opts.intervalSec = needValue(i++, arg); break;
             case '--once': opts.once = true; break;
@@ -149,7 +183,7 @@ function inferVersionFromPath(sdkDir) {
     return m ? m[1] : '';
 }
 
-function validateToken(raw) {
+function validateToken(raw, maxBytes = DEFAULT_MAX_TOKEN_BYTES) {
     if (typeof raw !== 'string') {
         throw new Error('SDK returned non-string token');
     }
@@ -158,13 +192,13 @@ function validateToken(raw) {
         throw new Error('SDK returned empty device token');
     }
     const byteLen = Buffer.byteLength(tok, 'utf8');
-    if (byteLen > MAX_TOKEN_BYTES) {
-        throw new Error(`Device token exceeds ${MAX_TOKEN_BYTES} bytes (got ${byteLen})`);
+    if (byteLen > maxBytes) {
+        throw new Error(`Device token exceeds ${maxBytes} bytes (got ${byteLen})`);
     }
     for (let i = 0; i < tok.length; i++) {
         const code = tok.charCodeAt(i);
-        if (code < 0x20 || code === 0x7f) {
-            throw new Error('Device token contains control characters');
+        if (code < 0x21 || code > 0x7e) {
+            throw new Error('Device token must be single-line visible ASCII');
         }
     }
     return tok;
@@ -183,31 +217,94 @@ function writeAtomic(filePath, content) {
     }
 }
 
-function normalizePushUrl(rawUrl) {
-    const trimmed = rawUrl.trim().replace(/\/+$/, '');
-    if (trimmed.endsWith('/panel/api/device_token')) {
-        return trimmed;
-    }
-    return `${trimmed}/panel/api/device_token`;
+function normalizePanelBase(rawUrl) {
+    let base = String(rawUrl || '').trim().replace(/\/+$/, '');
+    base = base.replace(/\/panel\/api\/accounts\/[^/]+\/device_token$/i, '');
+    base = base.replace(/\/panel\/api\/device_token$/i, '');
+    return base.replace(/\/+$/, '');
 }
 
-async function pushToken(pushUrl, apiKey, token) {
-    const target = normalizePushUrl(pushUrl);
+function normalizePushUrl(rawUrl, uid = '') {
+    const base = normalizePanelBase(rawUrl);
+    if (uid) {
+        return `${base}/panel/api/accounts/${encodeURIComponent(uid)}/device_token`;
+    }
+    return `${base}/panel/api/device_token`;
+}
+
+function authHeaders(apiKey) {
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
     }
+    return headers;
+}
+
+async function fetchEligibleAccounts(pushUrl, apiKey, realm = 'cn', includePaused = false) {
+    const target = `${normalizePanelBase(pushUrl)}/panel/api/overview`;
+    const headers = {};
+    if (apiKey) {
+        headers.Authorization = `Bearer ${apiKey}`;
+    }
     const res = await fetch(target, {
-        method: 'POST',
+        method: 'GET',
         headers,
-        body: JSON.stringify({ device_token: token }),
         signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
     });
     if (!res.ok) {
         const text = (await res.text().catch(() => '')).slice(0, 200);
-        throw new Error(`Push failed HTTP ${res.status}: ${text}`);
+        throw new Error(`Overview fetch failed HTTP ${res.status}: ${text}`);
+    }
+    const data = await res.json();
+    const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
+    return filterAccounts(accounts, realm, includePaused);
+}
+
+function filterAccounts(accounts, realm = 'cn', includePaused = false) {
+    const wantRealm = String(realm || 'cn').trim().toLowerCase();
+    const uids = [];
+    for (const acc of accounts) {
+        if (!acc || typeof acc.uid !== 'string' || !acc.uid.trim()) continue;
+        if (acc.disabled) continue;
+        if (!includePaused && acc.paused) continue;
+        const accRealm = String(acc.realm || 'cn').trim().toLowerCase();
+        if (wantRealm !== 'all' && accRealm !== wantRealm) continue;
+        uids.push(acc.uid.trim());
+    }
+    return uids;
+}
+
+async function pushToken(pushUrl, apiKey, token, { uid = '', ttlSec = DEFAULT_TTL_SEC, legacyPost = false } = {}) {
+    const target = normalizePushUrl(pushUrl, legacyPost ? '' : uid);
+    const method = legacyPost ? 'POST' : 'PUT';
+    const body = legacyPost
+        ? JSON.stringify({ device_token: token })
+        : JSON.stringify({ token, ttl_seconds: ttlSec });
+    const res = await fetch(target, {
+        method,
+        headers: authHeaders(apiKey),
+        body,
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+        const text = (await res.text().catch(() => '')).slice(0, 200);
+        throw new Error(`Push ${method} failed HTTP ${res.status}: ${text}`);
     }
     return res.status;
+}
+
+async function fetchOneToken(sdk, opts) {
+    const raw = await sdk.fetchDeviceToken({
+        usingCachedMessage: !opts.noCache,
+        includesOutdatedMessage: false,
+        includesDeviceInfo: true,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+    });
+    return validateToken(raw, opts.maxBytesNum);
+}
+
+function shortHash(tok) {
+    return crypto.createHash('sha256').update(tok, 'utf8').digest('hex').slice(0, 12);
 }
 
 function logInfo(msg) {
@@ -220,15 +317,69 @@ function logError(msg) {
 
 async function runOnce(sdk, opts) {
     const t0 = Date.now();
-    const raw = await sdk.fetchDeviceToken({
-        usingCachedMessage: !opts.noCache,
-        includesOutdatedMessage: false,
-        includesDeviceInfo: true,
-        timeoutMs: DEFAULT_TIMEOUT_MS,
-    });
-    const tok = validateToken(raw);
+    if (opts.perAccount) {
+        if (!opts.pushUrl) {
+            throw new Error('--per-account requires --push-url');
+        }
+        if (opts.legacyPost) {
+            throw new Error('--per-account cannot be combined with --legacy-post');
+        }
+        const uids = await fetchEligibleAccounts(opts.pushUrl, opts.apiKey, opts.realm, opts.includePaused);
+        const hashes = new Set();
+        let minLen = Infinity;
+        let maxLen = 0;
+        let okCount = 0;
+        const errors = [];
+
+        for (const uid of uids) {
+            try {
+                const tok = await fetchOneToken(sdk, opts);
+                const len = Buffer.byteLength(tok, 'utf8');
+                hashes.add(shortHash(tok));
+                if (len < minLen) minLen = len;
+                if (len > maxLen) maxLen = len;
+                if (!opts.dryRun) {
+                    await pushToken(opts.pushUrl, opts.apiKey, tok, { uid, ttlSec: opts.ttlSecNum });
+                }
+                okCount += 1;
+            } catch (err) {
+                errors.push(`${uid.slice(0, 8)}:${err && err.message ? err.message : String(err)}`);
+            }
+        }
+
+        let globalStatus = 'skipped';
+        if (!opts.noGlobal) {
+            const tok = await fetchOneToken(sdk, opts);
+            const len = Buffer.byteLength(tok, 'utf8');
+            hashes.add(shortHash(tok));
+            if (len < minLen) minLen = len;
+            if (len > maxLen) maxLen = len;
+            if (!opts.dryRun) {
+                const st = await pushToken(opts.pushUrl, opts.apiKey, tok, { ttlSec: opts.ttlSecNum });
+                globalStatus = String(st);
+            } else {
+                globalStatus = 'dry-run';
+            }
+            if (opts.out && !opts.dryRun) {
+                writeAtomic(opts.out, `${tok}\n`);
+                if (opts.postCmd) {
+                    execSync(opts.postCmd, { stdio: 'inherit' });
+                }
+            }
+        }
+
+        const lenRange = maxLen > 0 ? `${minLen}..${maxLen}` : '0';
+        const suffix = errors.length > 0 ? ` errs=${errors.length} [${errors.slice(0, 3).join('; ')}]` : '';
+        logInfo(`per-account realm=${opts.realm} pushed=${okCount}/${uids.length} unique=${hashes.size} len=${lenRange} global=${globalStatus} durationMs=${Date.now() - t0}${suffix}`);
+        if (uids.length > 0 && okCount === 0) {
+            throw new Error(`All ${uids.length} per-account pushes failed`);
+        }
+        return;
+    }
+
+    const tok = await fetchOneToken(sdk, opts);
     const byteLen = Buffer.byteLength(tok, 'utf8');
-    const prefix = tok.slice(0, 8);
+    const prefix = tok.slice(0, 4);
     const sinks = [];
 
     if (!opts.dryRun && opts.out) {
@@ -240,8 +391,12 @@ async function runOnce(sdk, opts) {
         }
     }
     if (!opts.dryRun && opts.pushUrl) {
-        const status = await pushToken(opts.pushUrl, opts.apiKey, tok);
-        sinks.push(`push=${status}`);
+        const status = await pushToken(opts.pushUrl, opts.apiKey, tok, {
+            uid: opts.uid,
+            ttlSec: opts.ttlSecNum,
+            legacyPost: opts.legacyPost,
+        });
+        sinks.push(`${opts.legacyPost ? 'post' : 'put'}${opts.uid ? `(${opts.uid.slice(0, 8)})` : ''}=${status}`);
     }
     if (opts.dryRun) {
         sinks.push('dry-run');
@@ -260,6 +415,26 @@ async function main() {
     if (!Number.isInteger(channelId) || channelId <= 0 || channelId > 2147483647) {
         throw new Error(`Invalid --channel-id: ${opts.channelId}`);
     }
+    const ttlSecNum = Number.parseInt(opts.ttlSec, 10);
+    if (!Number.isInteger(ttlSecNum) || ttlSecNum < 0 || ttlSecNum > MAX_TTL_SEC) {
+        throw new Error(`Invalid --ttl (expected 0..${MAX_TTL_SEC}): ${opts.ttlSec}`);
+    }
+    const maxBytesNum = Number.parseInt(opts.maxBytes, 10);
+    if (!Number.isInteger(maxBytesNum) || maxBytesNum < 1024) {
+        throw new Error(`Invalid --max-bytes (expected >=1024): ${opts.maxBytes}`);
+    }
+    if (!['cn', 'global', 'all'].includes(opts.realm)) {
+        throw new Error(`Invalid --realm (expected cn|global|all): ${opts.realm}`);
+    }
+    if (opts.perAccount && opts.uid) {
+        throw new Error('--per-account and --uid are mutually exclusive');
+    }
+    if (opts.legacyPost && opts.uid) {
+        throw new Error('--legacy-post cannot be combined with --uid');
+    }
+    opts.ttlSecNum = ttlSecNum;
+    opts.maxBytesNum = maxBytesNum;
+
     const intervalSec = Math.max(MIN_INTERVAL_SEC, Number.parseInt(opts.intervalSec, 10) || DEFAULT_INTERVAL_SEC);
 
     if (!opts.out && !opts.pushUrl && !(opts.once && opts.dryRun)) {
@@ -292,7 +467,7 @@ async function main() {
     } else {
         sdk.configure(channelId, opts.productName, productVersion);
     }
-    logInfo(`loaded turing-sdk from ${sdkDir} (channel=${channelId} product=${opts.productName}/${productVersion})`);
+    logInfo(`loaded turing-sdk from ${sdkDir} (channel=${channelId} product=${opts.productName}/${productVersion} maxBytes=${maxBytesNum} ttl=${ttlSecNum}s)`);
 
     if (opts.once) {
         await runOnce(sdk, opts);
@@ -337,7 +512,22 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    logError(err && err.message ? err.message : String(err));
-    process.exit(1);
-});
+module.exports = {
+    DEFAULT_MAX_TOKEN_BYTES,
+    DEFAULT_TTL_SEC,
+    parseArgs,
+    validateToken,
+    normalizePanelBase,
+    normalizePushUrl,
+    filterAccounts,
+    fetchEligibleAccounts,
+    pushToken,
+    runOnce,
+};
+
+if (require.main === module) {
+    main().catch((err) => {
+        logError(err && err.message ? err.message : String(err));
+        process.exit(1);
+    });
+}

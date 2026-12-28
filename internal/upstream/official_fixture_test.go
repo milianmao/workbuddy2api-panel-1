@@ -303,6 +303,9 @@ func TestOfficialParity(t *testing.T) {
 
 			var raw string
 			c := probeClient()
+			if tc.gl {
+				c.DeviceTokenIntl = true
+			}
 			raw = rawCaptured(t, false, func(base string) {
 				req := tc.build(c, a, base)
 				if req == nil {

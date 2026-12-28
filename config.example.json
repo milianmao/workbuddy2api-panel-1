@@ -116,6 +116,8 @@
     "client_name": "",
     "device_token": "",
     "device_token_file": "",
+    "device_token_intl": false,
+    "device_token_max_len": 65536,
     "passthrough_ip": false,
     "dump_dir": "",
     "dump_max_bytes": 0,

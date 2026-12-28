@@ -317,31 +317,38 @@ func loginDeviceNonce() string {
 // 取值来源（按优先级）：
 //
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量
-//	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出，上限 4KB）
+//	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出，受 GetDeviceTokenMaxLen 约束）
 func loginDeviceToken() string {
-	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); v != "" {
+	maxLen := upstream.GetDeviceTokenMaxLen()
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
 		return v
 	}
 	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
-		if info, err := os.Stat(p); err == nil && info.Size() <= int64(upstream.DeviceTokenFileMaxLen) {
-			if b, err := os.ReadFile(p); err == nil && len(b) <= upstream.DeviceTokenFileMaxLen {
-				return strings.TrimSpace(string(b))
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() <= int64(maxLen)+64 {
+			if b, err := os.ReadFile(p); err == nil {
+				if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
+					return v
+				}
 			}
 		}
 	}
 	return ""
 }
 
-// deviceToken 登录链路的设备令牌。
-// 优先采用专用登录环境变量，未设置时复用网关 upstream.device_token_file / device_token（4KB + mtime 热读）。
-func (p *Panel) deviceToken() string {
+// deviceTokenFor 登录链路的设备令牌：先按环境变量取，未配置则复用 upstream 的
+// 外部来源（目录 default.txt / 单文件 / 全局推送 / 静态配置）。国际版登录站点默认
+// 不发该头（upstream.device_token_intl=true 才发）。空 = 不发。
+func (p *Panel) deviceTokenFor(site loginSite) string {
 	if tok := loginDeviceToken(); tok != "" {
 		return tok
 	}
-	if p != nil && p.cfg.Upstream != nil {
-		return p.cfg.Upstream.ResolveDeviceToken(nil)
+	if p == nil || p.cfg.Upstream == nil {
+		return ""
 	}
-	return ""
+	if site.Realm == loginsite.RealmGlobal && !p.cfg.Upstream.DeviceTokenIntlEnabled() {
+		return ""
+	}
+	return p.cfg.Upstream.LoginDeviceToken()
 }
 
 // loginRoute 一次登录（加号）的出站出口。零值 = 直连（loginHTTP 原样出网）；
@@ -547,7 +554,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 五个 x-no-*。
-	data, status, err := doJSON(route, r.Context(), http.MethodPost, epState, stateHeaders(site, p.deviceToken()), bytes.NewReader([]byte("{}")), site)
+	data, status, err := doJSON(route, r.Context(), http.MethodPost, epState, stateHeaders(site, p.deviceTokenFor(site)), bytes.NewReader([]byte("{}")), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -672,7 +679,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	//   11217（RetryFetchToken）→ 还没登完，继续轮询；
 	//   12005/11212/11216（席位满/许可证过期/试用到期）→ 终态，立刻把上游 msg
 	//   抛给前端并停轮询（官方 SignLicenseError 行为），不再空转到 TTL。
-	devTok := p.deviceToken()
+	devTok := p.deviceTokenFor(pollSite)
 	tokRaw, _, err := doJSON(route, r.Context(), http.MethodGet, epToken+url.QueryEscape(state), tokenHeaders(pollSite, devTok), nil, pollSite)
 	if err != nil {
 		var envErr *loginEnvelopeError

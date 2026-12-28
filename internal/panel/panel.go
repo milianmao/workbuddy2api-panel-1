@@ -464,9 +464,14 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/update/install", p.installUpdate)
 	// 更新通道探测（issue #198）：分别探版本元数据与资产下载两条路。
 	p.mux.HandleFunc("POST /panel/api/update/probe", p.probeUpdate)
-	// 设备风控令牌（X-Device-Token）：状态查询与热推送（受 Bearer api_key 与跨站写闸保护）。
-	p.mux.HandleFunc("GET /panel/api/device_token", p.deviceTokenStatus)
-	p.mux.HandleFunc("POST /panel/api/device_token", p.deviceTokenUpdate)
+	// 设备风控令牌（X-Device-Token）：内存推送 API + 旧版 POST 兼容（受 Bearer api_key 与跨站写闸保护）。
+	p.mux.HandleFunc("GET /panel/api/device_token", p.deviceTokenGet)
+	p.mux.HandleFunc("PUT /panel/api/device_token", p.deviceTokenPut)
+	p.mux.HandleFunc("POST /panel/api/device_token", p.deviceTokenPostLegacy)
+	p.mux.HandleFunc("DELETE /panel/api/device_token", p.deviceTokenDelete)
+	p.mux.HandleFunc("POST /panel/api/device_token/refresh", p.deviceTokenRefresh)
+	p.mux.HandleFunc("PUT /panel/api/accounts/{uid}/device_token", p.accountDeviceTokenPut)
+	p.mux.HandleFunc("DELETE /panel/api/accounts/{uid}/device_token", p.accountDeviceTokenDelete)
 }
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。
@@ -1627,6 +1632,10 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	// 账号删除时清掉它对应的内存推送设备令牌（随账号清理，防残留串号）。
+	if p.cfg.Upstream != nil {
+		p.cfg.Upstream.ClearPushedDeviceToken(uid)
+	}
 	checkinMsg := ""
 	checkinDone := false
 	// checkin_state 是「这次签到到底发生了什么」的权威答复，四态见 upstream.CheckinState：
@@ -1710,6 +1719,10 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	// 账号删除时清掉它对应的内存推送设备令牌（随账号清理，防残留串号）。
+	if p.cfg.Upstream != nil {
+		p.cfg.Upstream.ClearPushedDeviceToken(uid)
+	}
 	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
@@ -1747,6 +1760,10 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
+	}
+	// 账号删除时清掉它对应的内存推送设备令牌（随账号清理，防残留串号）。
+	if p.cfg.Upstream != nil {
+		p.cfg.Upstream.ClearPushedDeviceToken(uid)
 	}
 	fileMsg := ""
 	if a.FilePath != "" {
